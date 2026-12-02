@@ -1,0 +1,10 @@
+# 100% synthetic credentials for a disposable in-memory database. Never reuse.
+spring:
+  main:
+    web-application-type: none
+  datasource:
+    url: jdbc:h2:mem:mooring
+    username: demo
+    password: synthetic-demo-only
+mybatis:
+  mapper-locations: classpath:mapper/*.xml

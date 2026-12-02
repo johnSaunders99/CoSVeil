@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  msrv:
+    name: MSRV Check & Test (Rust 1.64.0)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.64.0 (MSRV)
+        uses: dtolnay/rust-toolchain@1.64.0
+
+      - name: Install JDK for offline L3 compilation tests
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Go for the offline build-constraint regression
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22.x'
+          cache: false
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Configure git identity for offline E2E fixture repos
+        run: |
+          git config --global user.name "CoSVeil CI"
+          git config --global user.email "ci@cosveil.local"
+
+      - name: Check all targets on MSRV 1.64.0 (locked)
+        run: cargo check --locked --all-targets
+
+      - name: Run all unit and integration tests on MSRV 1.64.0 (locked)
+        run: cargo test --locked --all-targets
+
+  check-and-test:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install JDK for offline L3 compilation tests
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Go for the offline build-constraint regression
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22.x'
+          cache: false
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Configure git identity for offline E2E fixture repos
+        run: |
+          git config --global user.name "CoSVeil CI"
+          git config --global user.email "ci@cosveil.local"
+
+      - name: Check all targets (locked)
+        run: cargo check --locked --all-targets
+
+      - name: Run all unit and integration tests (offline, locked)
+        run: cargo test --locked --all-targets

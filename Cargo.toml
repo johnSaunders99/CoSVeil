@@ -1,0 +1,27 @@
+[package]
+name = "cosveil"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.64"
+description = "CoSVeil (CodeSyncVeil) - Offline reversible codebase anonymizer for AI coding tools"
+license = "MIT"
+
+[dependencies]
+clap = { version = "=4.0.32", features = ["derive"] }
+serde = { version = "=1.0.188", features = ["derive"] }
+serde_json = "=1.0.107"
+toml = "=0.5.11"
+regex = "=1.9.6"
+once_cell = "=1.18.0"
+walkdir = "=2.3.3"
+sha2 = "=0.10.6"
+hmac = "=0.12.1"
+hex = "=0.4.3"
+thiserror = "=1.0.49"
+anyhow = "=1.0.75"
+similar = "=2.3.0"
+tree-sitter = "=0.20.9"
+tree-sitter-java = "=0.20.2"
+tree-sitter-go = "=0.20.0"
+
+tempfile = "=3.6.0"

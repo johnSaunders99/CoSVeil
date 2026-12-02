@@ -1,0 +1,5 @@
+# Exercise the real 200,000-round vault KDF and full repository scans without
+# paying the cost of unoptimized generic crypto/regex code in every CLI child.
+# Inherits debug assertions, overflow checks and symbols from the dev profile.
+[profile.test]
+opt-level = 1
