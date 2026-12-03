@@ -100,7 +100,7 @@ The standalone offline binary is created at `target/release/cosveil` (`target\re
 
 ---
 
-Tagged releases package stripped executables for Linux x64, macOS arm64/x64 and Windows x64 with `SHA256SUMS.txt`. Verify the downloaded archive against the checksum before extracting. The release gate reads back the archived executable and rejects profile paths and PDB/CodeView markers, including those embedded in prebuilt standard libraries. Distribution uses Rust 1.85.1; Rust 1.64.0 remains the compatibility gate. A local MSRV build is not necessarily a distributable artifact.
+Tagged releases package stripped executables for Linux x64, macOS arm64/x64 and Windows x64 with `SHA256SUMS.txt`. Verify the downloaded archive against the checksum before extracting. The release gate reads the executable back from each archive and rejects build and user-profile paths, even if they came from a prebuilt standard library. Windows executables must also be free of PDB/CodeView and networking-DLL markers. Distribution uses Rust 1.85.1; Rust 1.64.0 remains the compatibility gate. A local MSRV build is not necessarily a distributable artifact.
 
 ## Quickstart
 

@@ -5,7 +5,7 @@ Pick an observable contract: a name that must round-trip, a binding that must re
 ## Compatibility and offline behavior
 
 - **Rust 1.64.0**, Edition 2021, is the minimum supported toolchain, including Windows MSVC. Use `match` or `if let` instead of `let … else`; avoid `std::sync::OnceLock`, `Option::is_some_and`, `std::io::IsTerminal` and `div_ceil`.
-- Do not add crates or refresh `Cargo.toml` / `Cargo.lock` for v1.3. The CLI's user-facing version is independent of the pinned package metadata. Keep existing entry points and serialized data readable.
+- Do not add crates or refresh direct dependencies for v1.3. For an MSRV repair, update only the affected transitive versions; `cargo metadata --locked` includes target-only dependencies that a host build may miss. The CLI and audit certificate take their version from `Cargo.toml`. Keep existing entry points and serialized data readable.
 - No sockets, `std::net`, HTTP clients, telemetry, remote model calls or registry lookups in the runtime. Do not introduce networking through FFI, dynamic loading or a helper process. Release Windows executables must have no WinSock, WinHTTP or WinINet imports. Use synthetic, locally prepared, offline inputs in tests.
 - The original owns the vault and restore state. The shadow owns its Git baseline. The handoff owns neither. Keep raw evidence out of output by default. A test-only need is not a reason to expose a production cipher API or weaken a privacy check.
 

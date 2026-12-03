@@ -40,5 +40,5 @@ pub use types::{
 };
 pub use vault::{BijectiveMap, Vault};
 
-/// User-facing CLI/report version; the locked Cargo package metadata is independent.
-pub const VERSION: &str = "1.3.0";
+/// The CLI and audit certificate use the same version as the Cargo package.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

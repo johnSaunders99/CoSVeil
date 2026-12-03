@@ -1,5 +1,6 @@
 # Rust build artifacts
 /target/
+/dist/
 **/*.rs.bk
 
 # CoSVeil local vault & state (never commit private mappings)

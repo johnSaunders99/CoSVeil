@@ -5,7 +5,7 @@ Describe the observable behavior, the using command or caller, and anything that
 ## Evidence
 
 - [ ] A synthetic case checks the new behavior and any relevant refusal/no-write path.
-- [ ] Runtime stays offline; no crate/lockfile changes or private data in fixtures and output.
+- [ ] Runtime stays offline; no new crates or private data in fixtures and output. Explain any required MSRV lockfile pins.
 - [ ] Both READMEs and architecture/CLI contracts reflect any user-visible changes.
 - [ ] Rust 1.64.0: `cargo check --locked --all-targets`, `cargo test --locked --all-targets`, `cargo build --locked --release`.
 

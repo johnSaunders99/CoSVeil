@@ -12,7 +12,7 @@
 
 ### Toolchain and MSRV
 
-The compiler floor is **Rust 1.64.0**, Edition 2021, including Windows MSVC. A platform C compiler builds the bundled tree-sitter grammars; parsing is local at runtime. Do not refresh the Cargo dependency graph for v1.3. Release distribution uses the separately pinned Rust 1.85.1 compiler. See [CONTRIBUTING.md](../CONTRIBUTING.md) for incompatible APIs and the three locked gates.
+The compiler floor is **Rust 1.64.0**, Edition 2021, including Windows MSVC. A platform C compiler builds the bundled tree-sitter grammars; parsing is local at runtime. Direct dependencies are pinned. The lockfile selects `libc 0.2.183` for Unix and `errno 0.3.7` to reuse the existing `windows-sys 0.48.0` without a second Windows dependency tree. Release distribution uses the separately pinned Rust 1.85.1 compiler. See [CONTRIBUTING.md](../CONTRIBUTING.md) for incompatible APIs and the three locked gates.
 
 ### Exact Crate Dependencies (`Cargo.toml`)
 | Crate | Version | Purpose |
@@ -181,7 +181,7 @@ Repository roots default to the current directory where applicable. Restore acce
 
 `handoff` copies the primary stream of regular files without following links, excludes the root Git database, audits the sibling staging tree, then renames that tree into place. On Unix, staged directories and files are owner-only at creation. A failed audit cannot replace an approved artifact. Replacing a nonempty destination also requires its canonical path and directory identity to match the previous publication record in the original repository. No marker is shipped. `status` uses export-time SHA-256 records for local drift; shadow counts use isolated, read-only Git plumbing against the recorded baseline, not just the latest commit.
 
-Release packaging is separate from runtime: native GitHub runners build locked dependencies, remap build paths, strip symbols, and inspect each executable for runner/workspace paths before archiving that executable alone. The tag job publishes four archives and checksums. A branch dispatch builds downloadable workflow artifacts without creating a tag or release. The Windows archive gate also rejects WinSock, WinHTTP and WinINet DLL markers. The CLI and HTML certificate report 1.3.0; the original Cargo package metadata and lockfile are unchanged. The two macOS jobs use separate Intel and arm64 [GitHub-hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
+Release packaging is separate from runtime: native GitHub runners build locked dependencies, remap build paths, strip symbols, and inspect each executable for runner/workspace paths before archiving that executable alone. The tag job publishes four archives and checksums. A branch dispatch builds downloadable workflow artifacts without creating a tag or release. The Windows archive gate also rejects PDB/CodeView markers and WinSock, WinHTTP and WinINet DLL names. A tag must match the built CLI version. The CLI and HTML certificate both read the Cargo package version (1.3.1). The two macOS jobs use separate Intel and arm64 [GitHub-hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
 
 ## 6. Reproducible workload
 

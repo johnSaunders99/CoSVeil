@@ -10,8 +10,16 @@ env:
 
 jobs:
   msrv:
-    name: MSRV Check & Test (Rust 1.64.0)
-    runs-on: ubuntu-latest
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Preserve the existing Linux status-check name.
+          - { os: ubuntu-latest, name: 'MSRV Check & Test (Rust 1.64.0)' }
+          - { os: macos-latest, name: 'MSRV Check & Test (Rust 1.64.0, macOS)' }
+          - { os: windows-latest, name: 'MSRV Check & Test (Rust 1.64.0, Windows)' }
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -38,6 +46,10 @@ jobs:
         run: |
           git config --global user.name "CoSVeil CI"
           git config --global user.email "ci@cosveil.local"
+
+      - name: Check declared MSRVs across the full lockfile
+        if: runner.os == 'Linux'
+        run: python3 .github/check_lock_msrv.py
 
       - name: Check all targets on MSRV 1.64.0 (locked)
         run: cargo check --locked --all-targets
