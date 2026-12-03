@@ -10,17 +10,9 @@ env:
 
 jobs:
   msrv:
-    name: ${{ matrix.name }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # Preserve the existing Linux status-check name.
-          - { os: ubuntu-latest, name: 'MSRV Check & Test (Rust 1.64.0)' }
-          - { os: macos-latest, name: 'MSRV Check & Test (Rust 1.64.0, macOS)' }
-          - { os: windows-latest, name: 'MSRV Check & Test (Rust 1.64.0, Windows)' }
-    runs-on: ${{ matrix.os }}
-    steps:
+    name: MSRV Check & Test (Rust 1.64.0)
+    runs-on: ubuntu-latest
+    steps: &msrv_steps
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -97,3 +89,14 @@ jobs:
 
       - name: Run all unit and integration tests (offline, locked)
         run: cargo test --locked --all-targets
+
+  msrv-platforms:
+    name: MSRV Check & Test (Rust 1.64.0, ${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, platform: macOS }
+          - { os: windows-latest, platform: Windows }
+    runs-on: ${{ matrix.os }}
+    steps: *msrv_steps
