@@ -8,6 +8,38 @@ fn absolute(path: &Path) -> Result<PathBuf> {
     Ok(std::env::current_dir()?.join(path))
 }
 
+fn macos_system_symlink_target(ancestor: &Path) -> Option<&'static str> {
+    match ancestor.to_str() {
+        Some("/var") => Some("private/var"),
+        Some("/tmp") => Some("private/tmp"),
+        Some("/etc") => Some("private/etc"),
+        _ => None,
+    }
+}
+
+/// macOS ships immutable root-level OS symlinks (`/var` -> `private/var`,
+/// `/tmp` -> `private/tmp`, `/etc` -> `private/etc`). Allow those exact system
+/// ancestors so paths under `$TMPDIR` (`/var/folders/...`) or `/tmp/...` work
+/// on macOS, while still rejecting every other symlink anywhere in the path.
+fn is_macos_system_root_ancestor(ancestor: &Path, full: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if ancestor == full {
+            return false;
+        }
+        let expected = match macos_system_symlink_target(ancestor) {
+            Some(target) => target,
+            None => return false,
+        };
+        std::fs::read_link(ancestor).map_or(false, |target| target == Path::new(expected))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (ancestor, full, macos_system_symlink_target(ancestor));
+        false
+    }
+}
+
 /// Check the path as supplied *before* canonicalization can hide a linked ancestor.
 /// A denied ancestor is an error, never evidence that the rest of the path is safe.
 pub(crate) fn reject_links(path: &Path) -> Result<()> {
@@ -16,7 +48,11 @@ pub(crate) fn reject_links(path: &Path) -> Result<()> {
     let components: Vec<_> = path.ancestors().collect();
     for p in components.into_iter().rev() {
         // Windows drive roots cannot themselves be an NTFS directory junction.
-        if !p.as_os_str().is_empty() && p.parent().is_some() && is_symlink_or_reparse(p)? {
+        if !p.as_os_str().is_empty()
+            && p.parent().is_some()
+            && !is_macos_system_root_ancestor(p, path)
+            && is_symlink_or_reparse(p)?
+        {
             return Err(CosveilError::Config(format!(
                 "refusing symlink or reparse point in '{}'",
                 path.display()
@@ -169,4 +205,30 @@ pub(crate) fn write(
 ) -> Result<()> {
     check_destination(path, inputs, trees)?;
     atomic_write(path, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_system_root_allowlist_is_strictly_bounded() {
+        assert_eq!(macos_system_symlink_target(Path::new("/var")), Some("private/var"));
+        assert_eq!(macos_system_symlink_target(Path::new("/tmp")), Some("private/tmp"));
+        assert_eq!(macos_system_symlink_target(Path::new("/etc")), Some("private/etc"));
+        for other in ["/var/folders", "/tmp/work", "/private/var", "var", "/Users/dev"] {
+            assert_eq!(macos_system_symlink_target(Path::new(other)), None);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let dir = tempfile::TempDir::new().unwrap();
+            let file = dir.path().join("patch.diff");
+            std::fs::write(&file, b"ok").unwrap();
+            assert!(reject_links(&file).is_ok());
+            assert!(reject_links(Path::new("/var")).is_err());
+            let link = dir.path().join("alias.diff");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert!(reject_links(&link).is_err());
+        }
+    }
 }
