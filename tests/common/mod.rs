@@ -7,6 +7,7 @@ use cosveil::types::{normalize_rel_path, sha256_hex};
 use cosveil::vault::Vault;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use walkdir::WalkDir;
@@ -129,11 +130,17 @@ pub fn read_bytes(root: &Path, rel: &str) -> Vec<u8> {
 
 /// Initialize a fresh git repository with local user config and an initial commit.
 pub fn init_git_repo(dir: &Path, commit_msg: &str) {
-    run_git(dir, &["init"]);
-    run_git(dir, &["config", "user.name", "Enterprise Dev"]);
-    run_git(dir, &["config", "user.email", "dev@acme-corp.com"]);
-    // Prevent CRLF autocrlf surprises on Windows during fixture setup.
-    run_git(dir, &["config", "core.autocrlf", "false"]);
+    run_git(dir, &["init", "--template="]);
+    // This is a fresh fixture. Keep the platform config written by Git, then
+    // append the same fixed identity and byte-preserving checkout policy once
+    // instead of starting three more Git processes for every source repo.
+    fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join(".git/config"))
+        .and_then(|mut config| config.write_all(
+            b"\n[user]\n\tname = Enterprise Dev\n\temail = dev@acme-corp.com\n[core]\n\tautocrlf = false\n",
+        ))
+        .expect("configure fresh fixture repository");
     run_git(dir, &["add", "-A"]);
     run_git(dir, &["commit", "-m", commit_msg]);
 }
@@ -171,7 +178,14 @@ pub fn git_status_porcelain(dir: &Path) -> String {
 /// Snapshot all files under `root`, optionally skipping `.git/` and/or `.cosveil/`.
 pub fn snapshot_tree(root: &Path, skip_git: bool, skip_cosveil: bool) -> BTreeMap<String, Vec<u8>> {
     let mut map = BTreeMap::new();
-    for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
+    // Prune only the two top-level directories the caller expressly excluded.
+    // Full safety snapshots still traverse and read every file under both.
+    for entry in WalkDir::new(root).into_iter().filter_entry(|e| {
+        e.depth() != 1
+            || !((skip_git && e.file_name() == ".git")
+                || (skip_cosveil && e.file_name() == ".cosveil"))
+    }) {
+        let entry = entry.expect("failed to walk fixture during snapshot");
         let path = entry.path();
         if path == root || !path.is_file() {
             continue;

@@ -52,9 +52,6 @@ fn run_audit_json(shadow_dir: &std::path::Path) -> (i32, AuditReport, String) {
 
 #[test]
 fn t4_1_and_t4_2_zero_vault_and_sensitive_data_leakage_in_shadow() {
-    let java_repo = build_java_enterprise_repo();
-    let go_repo = build_go_enterprise_repo();
-
     let forbidden_java = [
         "Pr0d#AcMe!P@y9941",
         "sk_live_acme_9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c",
@@ -82,10 +79,7 @@ fn t4_1_and_t4_2_zero_vault_and_sensitive_data_leakage_in_shadow() {
         "acme",
     ];
 
-    for (label, repo, forbidden) in [
-        ("java", &java_repo, &forbidden_java[..]),
-        ("go", &go_repo, &forbidden_go[..]),
-    ] {
+    let check_repo = |label: &str, repo: TempDir, forbidden: &[&str]| {
         run_cosveil(&["init", repo.path().to_str().unwrap()], None).assert_success("init");
 
         for level in ["l2", "l3"] {
@@ -174,7 +168,11 @@ fn t4_1_and_t4_2_zero_vault_and_sensitive_data_leakage_in_shadow() {
                 }
             }
         }
-    }
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| check_repo("java", build_java_enterprise_repo(), &forbidden_java));
+        check_repo("go", build_go_enterprise_repo(), &forbidden_go);
+    });
 }
 
 #[test]

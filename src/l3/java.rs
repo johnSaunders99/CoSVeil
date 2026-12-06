@@ -124,6 +124,20 @@ fn resolve(name: &str, at: Node, u: &Unit, db: &Catalog) -> Option<String> {
         None
     }
 }
+
+// Another indexed package may be imported on demand if it has no competing
+// type. Without a classpath we cannot make that promise for an external wildcard.
+fn unambiguous_util_wildcard(simple: &str, u: &Unit, db: &Catalog) -> bool {
+    u.wildcards.iter().any(|pkg| pkg == "java.util")
+        && u.wildcards.iter().all(|pkg| {
+            matches!(pkg.as_str(), "java.util" | "java.lang")
+                || (db.packages.contains_key(pkg) && !db.types.contains(&qualified(pkg, simple)))
+        })
+        && !u.static_imports.iter().any(|p| {
+            matches!(p.rsplit('.').next(), Some(name) if name == "*" || name == simple)
+        })
+}
+
 fn ty(n: Node, u: &Unit, db: &Catalog) -> Option<String> {
     match n.kind() {
         "type_identifier" | "identifier" => resolve(u.text(n), n, u, db),
@@ -136,7 +150,44 @@ fn ty(n: Node, u: &Unit, db: &Catalog) -> Option<String> {
                     "type_identifier" | "scoped_type_identifier" | "generic_type"
                 )
             })?;
-            ty(base, u, db)
+            if let Some(t) = ty(base, u, db) {
+                return Some(t); // a project-defined List or Map is not java.util
+            }
+            if n.kind() != "generic_type" {
+                return None;
+            }
+            let raw = dotted(base, u);
+            if db.shadow_types.contains(&raw) {
+                return None;
+            }
+            let name = u.imports.get(&raw).unwrap_or(&raw).as_str();
+            let simple = name.strip_prefix("java.util.").unwrap_or(name);
+            let (index, make): (usize, fn(&str) -> String) = match simple {
+                "List" => (0, list_of),
+                "Map" => (1, map_of),
+                _ => return None,
+            };
+            if name == simple && !unambiguous_util_wildcard(simple, u, db) {
+                return None;
+            }
+            let args = n
+                .named_children(&mut c)
+                .find(|v| v.kind() == "type_arguments")?;
+            let mut a = args.walk();
+            let mut arg = args
+                .named_children(&mut a)
+                .filter(|v| v.kind() != "comment")
+                .nth(index)?;
+            if arg.kind() == "wildcard" {
+                let mut w = arg.walk();
+                if !arg.children(&mut w).any(|v| v.kind() == "extends") {
+                    return None;
+                }
+                arg = arg.named_children(&mut w).find(|v| {
+                    !matches!(v.kind(), "annotation" | "marker_annotation" | "comment")
+                })?;
+            }
+            ty(arg, u, db).map(|s| make(&s))
         }
         _ => None,
     }
@@ -245,7 +296,10 @@ pub(super) fn declarations(u: &Unit, db: &mut Catalog, cfg: &Config) {
                 } else {
                     db.keep.insert(name.into());
                 }
-                if lang::java::is_standard_java_object_method(name) || modifier(n, u, "Override") {
+                if lang::java::is_standard_java_object_method(name)
+                    || (modifier(n, u, "Override")
+                        && !owner(n, u).map_or(false, |id| db.overrides_schema_method(&id, name)))
+                {
                     db.keep.insert(name.into());
                 } else if annotated(n) {
                     // Spring/ORM annotations and lifecycle callbacks are not private contracts.
@@ -421,6 +475,15 @@ fn accessible(n: Node, name: &str, u: &Unit, db: &Catalog) -> bool {
     })
 }
 
+// Internal type descriptors, not owned classes. java.util.List/Map methods
+// keep their external spellings even if the project declares a method called get.
+pub(super) fn list_of(item: &str) -> String {
+    format!("list:{}", item)
+}
+pub(super) fn map_of(value: &str) -> String {
+    format!("map:{}", value)
+}
+
 fn expr(n: Node, u: &Unit, db: &Catalog, b: &Bindings, depth: u8) -> Option<String> {
     if depth > 24 {
         return None;
@@ -433,7 +496,17 @@ fn expr(n: Node, u: &Unit, db: &Catalog, b: &Bindings, depth: u8) -> Option<Stri
             if let Some(binding) = b.get(name, n.start_byte()) {
                 return match binding {
                     Bound::Type(t) => ty(t, u, db),
-                    Bound::Expr(e) => sub(e),
+                    Bound::Expr(e) => {
+                        let t = sub(e)?;
+                        if e.parent().map_or(false, |p| {
+                            p.kind() == "enhanced_for_statement"
+                                && p.child_by_field_name("value") == Some(e)
+                        }) {
+                            t.strip_prefix("list:").map(str::to_owned)
+                        } else {
+                            Some(t)
+                        }
+                    }
                     Bound::Unknown => None,
                 };
             }
@@ -453,6 +526,18 @@ fn expr(n: Node, u: &Unit, db: &Catalog, b: &Bindings, depth: u8) -> Option<Stri
             };
             let name = u.field(n, "name").or_else(|| u.field(n, "field"))?;
             if let Some(id) = recv {
+                if n.kind() == "method_invocation" {
+                    if let Some(t) =
+                        id.strip_prefix("list:")
+                            .filter(|_| name == "get")
+                            .or_else(|| {
+                                id.strip_prefix("map:")
+                                    .filter(|_| matches!(name, "get" | "getOrDefault"))
+                            })
+                    {
+                        return Some(t.into());
+                    }
+                }
                 if let Some(result) = db.lookup(&id, name) {
                     return result.clone();
                 }
@@ -466,7 +551,13 @@ fn expr(n: Node, u: &Unit, db: &Catalog, b: &Bindings, depth: u8) -> Option<Stri
         _ => ty(n, u, db),
     }
 }
-pub(super) fn uses(u: &Unit, db: &mut Catalog, cfg: &Config, vault: &Vault) {
+pub(super) fn uses(
+    u: &Unit,
+    db: &mut Catalog,
+    cfg: &Config,
+    vault: &Vault,
+) -> BTreeMap<Span, String> {
+    let mut schema_uses = BTreeMap::new();
     let b = bindings(u);
     for name in b.0.keys() {
         // Preserve the existing distinction between a stem-mapped member and a
@@ -479,6 +570,24 @@ pub(super) fn uses(u: &Unit, db: &mut Catalog, cfg: &Config, vault: &Vault) {
     }
     visit(u.tree.root_node(), |n| {
         match n.kind() {
+            "switch_label" => {
+                if let Some(en) = ancestor(n, |p| p.kind() == "switch_expression")
+                    .and_then(|s| s.child_by_field_name("condition"))
+                    .and_then(|e| expr(e, u, db, &b, 0))
+                {
+                    let mut c = n.walk();
+                    for label in n
+                        .named_children(&mut c)
+                        .filter(|l| l.kind() == "identifier")
+                    {
+                        if let Some(mapped) =
+                            db.schema_accessors.get(&qualified(&en, u.text(label)))
+                        {
+                            schema_uses.insert(span(label), mapped.clone());
+                        }
+                    }
+                }
+            }
             "marker_annotation" | "annotation" => {
                 if let Some(path) = n.child_by_field_name("name") {
                     let name = dotted(path, u);
@@ -524,10 +633,17 @@ pub(super) fn uses(u: &Unit, db: &mut Catalog, cfg: &Config, vault: &Vault) {
                     )
                 };
                 if let (Some(obj), Some(name)) = (recv, member) {
+                    let position = span(name);
                     let name = u.text(name);
                     let nested_type =
                         n.kind() == "field_access" && resolve(u.text(n), n, u, db).is_some();
                     let receiver = expr(obj, u, db, &b, 0);
+                    if let Some(mapped) = receiver
+                        .as_ref()
+                        .and_then(|id| db.schema_accessors.get(&qualified(id, name)))
+                    {
+                        schema_uses.insert(position, mapped.clone());
+                    }
                     if receiver.is_none()
                         && obj.kind() == "identifier"
                         && db.names.get(u.text(obj)) == Some(&Role::Type)
@@ -596,16 +712,48 @@ pub(super) fn uses(u: &Unit, db: &mut Catalog, cfg: &Config, vault: &Vault) {
                 if n.parent()
                     .map_or(true, |p| p.kind() != "scoped_type_identifier") =>
             {
-                if ty(n, u, db).is_none() {
-                    db.keep.insert(u.text(n).into());
+                match ty(n, u, db) {
+                    Some(id) => {
+                        if let Some(mapped) = db.schema_accessors.get(&id) {
+                            schema_uses.insert(span(n), mapped.clone());
+                        }
+                    }
+                    None => {
+                        db.keep.insert(u.text(n).into());
+                    }
                 }
             }
             _ => {}
+        }
+        if n.kind() == "identifier"
+            && !u.static_imports.is_empty()
+            && u.text(n)
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            && n.parent().map_or(false, |p| {
+                !matches!(p.kind(), "scoped_identifier" | "switch_label")
+                    && p.child_by_field_name("name") != Some(n)
+                    && p.child_by_field_name("field") != Some(n)
+            })
+            && b.get(u.text(n), n.start_byte()).is_none()
+            && !owner(n, u).map_or(false, |id| db.has_member(&id, u.text(n)))
+        {
+            for import in &u.static_imports {
+                if let Some((owner, member)) = import.rsplit_once('.') {
+                    if member == "*" || member == u.text(n) {
+                        if let Some(mapped) = db.schema_accessors.get(&qualified(owner, u.text(n)))
+                        {
+                            schema_uses.insert(span(n), mapped.clone());
+                        }
+                    }
+                }
+            }
         }
     });
     if u.tree.root_node().has_error() {
         db.l2.extend(words(&u.src).map(str::to_owned));
     }
+    schema_uses
 }
 
 fn mapped_package(pkg: &str, db: &Catalog, cfg: &Config, vault: &Vault) -> String {
@@ -666,6 +814,15 @@ pub(super) fn qualifiers(u: &Unit, db: &Catalog, p: &mut FilePlan, cfg: &Config,
         let mut owned_type = false;
         for (i, v) in names.iter().enumerate() {
             path = qualified(&path, u.text(*v));
+            // A generated nested type or its static label must have precisely
+            // the spelling derived from the schema, not a fresh stem pass on
+            // protoc's flattened or digit-capitalized Java identifier.
+            if n.kind() == "import_declaration" || n.kind() == "scoped_type_identifier" {
+                let id = if decl { None } else { resolve(&path, n, u, db) };
+                if let Some(mapped) = db.schema_accessors.get(id.as_ref().unwrap_or(&path)) {
+                    p.tokens.insert(span(*v), mapped.clone());
+                }
+            }
             if db.packages.contains_key(&path) {
                 pkg = Some((i + 1, path.clone()));
             }

@@ -195,6 +195,8 @@ impl L1Category {
 pub enum LanguageKind {
     Java,
     Go,
+    Python,
+    Proto,
     Sql,
     Yaml,
     Xml,
@@ -234,6 +236,9 @@ impl LanguageKind {
         match ext.as_str() {
             "java" => LanguageKind::Java,
             "go" => LanguageKind::Go,
+            "py" | "pyi" => LanguageKind::Python,
+            "proto" => LanguageKind::Proto,
+            "pyc" | "pyo" => LanguageKind::Binary,
             "sql" => LanguageKind::Sql,
             "yml" | "yaml" => LanguageKind::Yaml,
             "xml" => LanguageKind::Xml,
@@ -253,7 +258,10 @@ impl LanguageKind {
 
     /// Returns true if this file is a first-class parsed programming language.
     pub fn is_source_code(self) -> bool {
-        matches!(self, LanguageKind::Java | LanguageKind::Go)
+        matches!(
+            self,
+            LanguageKind::Java | LanguageKind::Go | LanguageKind::Python | LanguageKind::Proto
+        )
     }
 
     /// Returns true if this file is a synchronized config/data/text format.
@@ -466,6 +474,11 @@ pub struct FileAnalysis {
     pub tokens: Vec<ExtractedToken>,
     pub comments: Vec<CommentSpan>,
     pub strings: Vec<StringSpan>,
+    /// Literal-only Python ranges exclude f-string interpolation; offsets refer to source bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub python_literal_parts: Vec<(Span, bool)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub python_syntax_valid: bool,
     /// Simple identifier names imported from protected external libraries/stdlib in this file.
     pub protected_identifiers: BTreeSet<String>,
     /// Candidate lowercase stems discovered in this file that may represent domain terms.

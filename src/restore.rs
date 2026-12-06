@@ -22,9 +22,10 @@ use similar::{DiffOp, TextDiff};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-mod file_write;
+pub(crate) mod file_write;
 #[cfg(any(unix, test))]
 mod mount_guard;
+mod object_guard;
 mod slice_guard;
 /// Options for `cosveil restore`.
 #[derive(Debug, Clone)]
@@ -51,6 +52,14 @@ pub fn run_restore(opts: &RestoreOptions) -> Result<RestorePlan> {
 /// Plan (and optionally apply) a reverse-mapped restore, optionally bypassing original-repo
 /// conflict checks when `force == true`.
 pub fn run_restore_with_force(opts: &RestoreOptions, force: bool) -> Result<RestorePlan> {
+    restore_with_patch(opts, force, None)
+}
+
+pub(crate) fn restore_with_patch(
+    opts: &RestoreOptions,
+    force: bool,
+    sections: Option<&[crate::ingest::patch::Section]>,
+) -> Result<RestorePlan> {
     if !is_initialized(&opts.repo_root) {
         return Err(CosveilError::NotInitialized(opts.repo_root.clone()));
     }
@@ -80,8 +89,85 @@ pub fn run_restore_with_force(opts: &RestoreOptions, force: bool) -> Result<Rest
         .clone();
 
     let baseline_commit = export_state.baseline_commit.clone();
+    let record_for = |shadow: &str| {
+        export_state
+            .original_for_shadow(shadow)
+            .and_then(|p| export_state.files_by_original.get(p))
+    };
     slice_guard::verify_skeletons(&opts.shadow_dir, &export_state)?;
-    let raw_changes = collect_shadow_changes(&opts.shadow_dir, &baseline_commit)?;
+    let staged = sections
+        .map(|s| crate::ingest::stage(&opts.shadow_dir, &export_state, s))
+        .transpose()?;
+    let mut original_before = BTreeMap::new();
+    let raw_changes = if let Some(staged) = &staged {
+        let mut changes = Vec::new();
+        let shadow = fs::canonicalize(&opts.shadow_dir)?;
+        let repo = fs::canonicalize(&opts.repo_root)?;
+        for (name, image) in staged {
+            let recorded = record_for(name);
+            let orig = mapper::reverse_map_file_path(name, &vault, Some(&export_state));
+            let path = crate::ingest::target(&repo, &orig)?;
+            if path.starts_with(&shadow)
+                || LanguageKind::from_path(Path::new(&orig)) == LanguageKind::Binary
+            {
+                return Err(CosveilError::Config(
+                    "unsafe or non-text ingest destination".into(),
+                ));
+            }
+            if let (Some(rec), Some(after)) = (recorded, &image.after) {
+                if sha256_hex(after) == rec.shadow_sha256 {
+                    // Returning the shadow to its baseline is allowed, but authorizes
+                    // no original-side read, conflict or write (including under --force).
+                    continue;
+                }
+            }
+            let exists = crate::ingest::regular(&path)?.is_some();
+            if recorded.is_some() != exists
+                || (recorded.is_none() && export_state.files_by_original.contains_key(&orig))
+            {
+                return Err(CosveilError::Config(
+                    "ingest refuses a missing original or an addition over an existing original"
+                        .into(),
+                ));
+            }
+            original_before.insert(
+                orig,
+                if exists {
+                    Some(fs::read(&path).map_err(|e| CosveilError::io(&path, e))?)
+                } else {
+                    None
+                },
+            );
+            match (recorded, &image.after) {
+                (Some(_), Some(_)) => changes.push(RawShadowChange::Modified(name.clone())),
+                (Some(_), None) => changes.push(RawShadowChange::Deleted(name.clone())),
+                (None, Some(_)) => changes.push(RawShadowChange::Added(name.clone())),
+                (None, None) => {
+                    return Err(CosveilError::Config(
+                        "cannot ingest deletion of an unexported shadow file".into(),
+                    ))
+                }
+            }
+        }
+        changes
+    } else {
+        collect_shadow_changes(&opts.shadow_dir, &baseline_commit)?
+    };
+    let read_shadow = |name: &str, path: &Path| -> Result<Vec<u8>> {
+        match &staged {
+            Some(images) => images
+                .get(name)
+                .and_then(|i| i.after.clone())
+                .ok_or_else(|| CosveilError::Config("missing staged patch image".into())),
+            None => fs::read(path).map_err(|e| CosveilError::io(path, e)),
+        }
+    };
+    let read_original = |name: &str, path: &Path| -> std::io::Result<Vec<u8>> {
+        match original_before.get(name) {
+            Some(Some(bytes)) => Ok(bytes.clone()),
+            _ => fs::read(path),
+        }
+    };
     if export_state.sliced {
         slice_guard::verify_changes(&opts.repo_root, &export_state, &vault, &raw_changes)?;
     }
@@ -91,6 +177,20 @@ pub fn run_restore_with_force(opts: &RestoreOptions, force: bool) -> Result<Rest
     // Unconditional conflicts (duplicate destinations, incompatible rename/delete/write ops,
     // ambiguous redacted comment overwrites) that MUST NEVER be bypassed even with `force == true`.
     let mut fatal_conflicts: Vec<ConflictItem> = Vec::new();
+    let mut identity = DestinationIdentity::new(&opts.repo_root);
+    let mut opaque = slice_guard::ReservedNames::new(
+        export_state
+            .files_by_original
+            .values()
+            .filter(|r| r.is_binary)
+            .map(|r| r.original_path.as_str()),
+    );
+    let mut reject_opaque_destination = |name: &str, fs: &mut DestinationIdentity| -> Result<()> {
+        if opaque.overlaps(name, fs)? {
+            return Err(opaque_target(name));
+        }
+        Ok(())
+    };
 
     for change in raw_changes {
         match change {
@@ -101,8 +201,18 @@ pub fn run_restore_with_force(opts: &RestoreOptions, force: bool) -> Result<Rest
                 let orig_abs = safe_join(&opts.repo_root, &safe_orig_rel)?;
                 let shadow_abs = safe_join(&opts.shadow_dir, Path::new(&shadow_rel))?;
 
+                let curr_shadow_bytes = read_shadow(&shadow_rel, &shadow_abs)?;
+                if let Some(rec) = record_for(&shadow_rel) {
+                    if staged.is_none() && sha256_hex(&curr_shadow_bytes) == rec.shadow_sha256 {
+                        continue;
+                    }
+                    if rec.is_binary {
+                        return Err(opaque_target(&orig_rel));
+                    }
+                }
+                reject_opaque_destination(&orig_rel, &mut identity)?;
                 // Conflict check against recorded export-time SHA-256
-                let orig_bytes = match fs::read(&orig_abs) {
+                let orig_bytes = match read_original(&orig_rel, &orig_abs) {
                     Ok(b) => b,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         conflicts.push(ConflictItem {
@@ -129,8 +239,6 @@ pub fn run_restore_with_force(opts: &RestoreOptions, force: bool) -> Result<Rest
                     }
                 }
 
-                let curr_shadow_bytes =
-                    fs::read(&shadow_abs).map_err(|e| CosveilError::io(&shadow_abs, e))?;
                 let base_shadow_bytes =
                     git_show_blob(&opts.shadow_dir, &baseline_commit, &shadow_rel)?;
 
@@ -146,6 +254,9 @@ pub fn run_restore_with_force(opts: &RestoreOptions, force: bool) -> Result<Rest
                     decode_text_utf8_or_utf16(&curr_shadow_bytes)
                 };
                 let is_bin = decoded_orig.is_none() || decoded_curr.is_none();
+                if staged.is_some() && is_bin {
+                    return Err(opaque_target(&orig_rel));
+                }
 
                 let (new_bytes, unified_diff) = if is_bin {
                     (
@@ -203,6 +314,7 @@ pub fn run_restore_with_force(opts: &RestoreOptions, force: bool) -> Result<Rest
                 let safe_orig_rel = validate_safe_restore_target(&orig_rel)?;
                 let orig_abs = safe_join(&opts.repo_root, &safe_orig_rel)?;
                 let shadow_abs = safe_join(&opts.shadow_dir, Path::new(&shadow_rel))?;
+                reject_opaque_destination(&orig_rel, &mut identity)?;
 
                 if orig_abs.exists() {
                     conflicts.push(ConflictItem {
@@ -215,8 +327,7 @@ pub fn run_restore_with_force(opts: &RestoreOptions, force: bool) -> Result<Rest
                     });
                 }
 
-                let curr_shadow_bytes =
-                    fs::read(&shadow_abs).map_err(|e| CosveilError::io(&shadow_abs, e))?;
+                let curr_shadow_bytes = read_shadow(&shadow_rel, &shadow_abs)?;
                 let kind = LanguageKind::from_path(Path::new(&orig_rel));
                 let decoded_curr = if kind == LanguageKind::Binary {
                     None
@@ -259,14 +370,17 @@ pub fn run_restore_with_force(opts: &RestoreOptions, force: bool) -> Result<Rest
                     mapper::reverse_map_file_path(&shadow_rel, &vault, Some(&export_state));
                 let safe_orig_rel = validate_safe_restore_target(&orig_rel)?;
                 let orig_abs = safe_join(&opts.repo_root, &safe_orig_rel)?;
+                if !record_for(&shadow_rel).map_or(false, |r| r.is_binary) {
+                    reject_opaque_destination(&orig_rel, &mut identity)?;
+                }
 
                 let mut old_text = String::new();
                 let mut is_bin =
                     LanguageKind::from_path(Path::new(&orig_rel)) == LanguageKind::Binary;
 
                 if orig_abs.is_file() {
-                    let orig_bytes =
-                        fs::read(&orig_abs).map_err(|e| CosveilError::io(&orig_abs, e))?;
+                    let orig_bytes = read_original(&orig_rel, &orig_abs)
+                        .map_err(|e| CosveilError::io(&orig_abs, e))?;
                     if let Some(rec) = export_state.files_by_original.get(&orig_rel) {
                         if sha256_hex(&orig_bytes) != rec.original_sha256 {
                             conflicts.push(ConflictItem {
@@ -313,6 +427,10 @@ pub fn run_restore_with_force(opts: &RestoreOptions, force: bool) -> Result<Rest
                 let from_abs = safe_join(&opts.repo_root, &safe_from_rel)?;
                 let to_abs = safe_join(&opts.repo_root, &safe_to_rel)?;
                 let shadow_new_abs = safe_join(&opts.shadow_dir, Path::new(&new_path))?;
+                reject_opaque_destination(&to_orig, &mut identity)?;
+                if !record_for(&old_path).map_or(false, |r| r.is_binary) {
+                    reject_opaque_destination(&from_orig, &mut identity)?;
+                }
 
                 let orig_bytes = match fs::read(&from_abs) {
                     Ok(b) => b,
@@ -356,6 +474,24 @@ pub fn run_restore_with_force(opts: &RestoreOptions, force: bool) -> Result<Rest
 
                 let curr_shadow_bytes =
                     fs::read(&shadow_new_abs).map_err(|e| CosveilError::io(&shadow_new_abs, e))?;
+                if let Some(rec) = record_for(&old_path).filter(|r| r.is_binary) {
+                    if sha256_hex(&curr_shadow_bytes) != rec.shadow_sha256 {
+                        return Err(opaque_target(&from_orig));
+                    }
+                    // A pure move carries the actual original bytes, not a stale shadow.
+                    operations.push(RestoreFileOp {
+                        kind: FileChangeKind::Renamed {
+                            from_shadow: old_path,
+                            from_original: from_orig.clone(),
+                        },
+                        shadow_rel_path: new_path,
+                        unified_diff: format!("Binary file renamed {} -> {}\n", from_orig, to_orig),
+                        original_rel_path: to_orig,
+                        new_content: Some(orig_bytes),
+                        is_binary: true,
+                    });
+                    continue;
+                }
                 let base_shadow_bytes =
                     git_show_blob(&opts.shadow_dir, &baseline_commit, &old_path)?;
 
@@ -426,7 +562,6 @@ pub fn run_restore_with_force(opts: &RestoreOptions, force: bool) -> Result<Rest
     // E3: Index ALL planned destinations & rename sources by filesystem identity (case-folded
     // on Windows) and unconditionally reject duplicate destinations or incompatible
     // write/delete/rename operations EVEN when `force == true`.
-    let mut identity = DestinationIdentity::new(&opts.repo_root);
     detect_planned_operation_collisions(&operations, &mut fatal_conflicts, |p| identity.key(p))?;
     conflicts.extend(fatal_conflicts.iter().cloned());
 
@@ -450,6 +585,18 @@ pub fn run_restore_with_force(opts: &RestoreOptions, force: bool) -> Result<Rest
     // 2. Local original-repo modification conflicts abort with ZERO writes unless `force == true`.
     if !force && !conflicts.is_empty() {
         return Err(CosveilError::Conflict(conflicts));
+    }
+
+    if let Some(images) = staged {
+        crate::ingest::publish(opts, &images, &operations, &original_before)?;
+        return Ok(RestorePlan {
+            shadow_dir: opts.shadow_dir.clone(),
+            original_repo: opts.repo_root.clone(),
+            baseline_commit,
+            operations,
+            conflicts,
+            applied: true,
+        });
     }
 
     // Carry the decision through publication: a slice addition must still be
@@ -520,6 +667,13 @@ pub fn run_restore_with_force(opts: &RestoreOptions, force: bool) -> Result<Rest
         conflicts,
         applied: true,
     })
+}
+
+pub(crate) fn opaque_target(name: &str) -> CosveilError {
+    CosveilError::Config(format!(
+        "refusing to patch or overwrite opaque binary file '{}'",
+        name
+    ))
 }
 
 /// Format a human-readable summary and unified diff preview for a [`RestorePlan`].
@@ -594,6 +748,12 @@ pub(crate) fn validate_safe_restore_target(rel_posix: &str) -> Result<PathBuf> {
         match comp {
             std::path::Component::Normal(part) => {
                 let s = part.to_string_lossy();
+                #[cfg(windows)]
+                if s.contains(':') || s.ends_with('.') || s.ends_with(' ') {
+                    return Err(CosveilError::Config(format!(
+                        "refusing ambiguous Windows restore path '{}'", rel_posix
+                    )));
+                }
                 if s.eq_ignore_ascii_case(".git") || s.eq_ignore_ascii_case(COSVEIL_DIR) {
                     return Err(CosveilError::Config(format!(
                         "refusing to touch metadata path '{}'",
@@ -641,6 +801,7 @@ pub(crate) fn safe_join(root: &Path, rel: &Path) -> Result<PathBuf> {
 struct DestinationIdentity<'a> {
     root: &'a Path,
     sensitive: BTreeMap<PathBuf, bool>,
+    entries: object_guard::Entries,
 }
 
 impl<'a> DestinationIdentity<'a> {
@@ -648,6 +809,7 @@ impl<'a> DestinationIdentity<'a> {
         Self {
             root,
             sensitive: BTreeMap::new(),
+            entries: object_guard::Entries::default(),
         }
     }
 
@@ -1269,7 +1431,17 @@ fn merge_aligned_hunks(
                             orig_rel_path.display()
                         ));
                     }
-                    out.push_str(orig_lines[old_index + k]);
+                    let (old, new) = (old_index + k, new_index + k);
+                    if base_lines[old].ends_with('\n') != curr_lines[new].ends_with('\n') {
+                        // Equal text does not imply an equal EOF terminator. Keep the
+                        // original line (including private comments) and its EOL style.
+                        out.push_str(strip_line_ending(orig_lines[old]));
+                        if curr_lines[new].ends_with('\n') {
+                            out.push_str(orig_eol);
+                        }
+                    } else {
+                        out.push_str(orig_lines[old]);
+                    }
                 }
             }
             DiffOp::Delete { .. } => {
@@ -1397,18 +1569,27 @@ fn comments_by_line<'a>(
             continue;
         }
         let whole = &source[span.start..span.end];
-        let (family, single, opening, middle, closing) = if whole.starts_with("/*") {
-            ("/*", "/* [comment] */", "/* [comment]", " *", " */")
-        } else if whole.starts_with("<!--") {
-            ("<!--", "<!-- [comment] -->", "<!-- [comment]", "", "-->")
-        } else if whole.starts_with("//") {
-            ("//", "// [comment]", "", "", "")
-        } else if whole.starts_with("--") {
-            ("--", "-- [comment]", "", "", "")
-        } else {
-            // Properties also accepts '!' as the original comment introducer.
-            ("#", "# [comment]", "", "", "")
-        };
+        let (family, single, opening, middle, closing) =
+            if kind == LanguageKind::Python && comment.is_doc {
+                (
+                    "docstring",
+                    "\"\"\"[comment]\"\"\"",
+                    "\"\"\"[comment]",
+                    "",
+                    "\"\"\"",
+                )
+            } else if whole.starts_with("/*") {
+                ("/*", "/* [comment] */", "/* [comment]", " *", " */")
+            } else if whole.starts_with("<!--") {
+                ("<!--", "<!-- [comment] -->", "<!-- [comment]", "", "-->")
+            } else if whole.starts_with("//") {
+                ("//", "// [comment]", "", "", "")
+            } else if whole.starts_with("--") {
+                ("--", "-- [comment]", "", "", "")
+            } else {
+                // Properties also accepts '!' as the original comment introducer.
+                ("#", "# [comment]", "", "", "")
+            };
         let first_row = starts.partition_point(|&start| start <= span.start) - 1;
         let is_redacted_block = !opening.is_empty() && whole.lines().next() == Some(opening);
         for row in first_row..lines.len() {

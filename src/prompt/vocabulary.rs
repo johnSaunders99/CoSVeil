@@ -38,7 +38,7 @@ pub(super) fn preview_l3(repo: &Path, cfg: &Config, vault: &mut Vault) -> Result
         )?;
         if matches!(
             kind,
-            LanguageKind::Java | LanguageKind::Go | LanguageKind::Xml
+            LanguageKind::Java | LanguageKind::Go | LanguageKind::Python | LanguageKind::Xml
         ) {
             let mapped = mapper::anonymize_indexed(
                 text,
@@ -68,12 +68,18 @@ pub(super) fn forward_word(
 ) -> Result<String> {
     let word = &text[start..end];
     if level == AnonymizationLevel::L3 && kind != LanguageKind::Sql {
+        let bare = if kind == LanguageKind::Python {
+            word.trim_start_matches('_')
+        } else {
+            word
+        };
+        let prefix = &word[..word.len() - bare.len()];
         let active = vault.prompt_l3.as_ref();
         let mut choices = vault
             .l3_definitions
             .values()
             .chain(std::iter::once(&vault.l3_symbols))
-            .filter_map(|m| m.get_forward(word))
+            .filter_map(|m| m.get_forward(bare))
             .filter(|fake| active.map_or(true, |a| a.contains(kind, fake)));
         if let Some(one) = choices.next() {
             if let Some(two) = choices.next() {
@@ -104,12 +110,12 @@ pub(super) fn forward_word(
                     !role.is_empty() && name.get(2..).map_or(false, |s| s.starts_with(role))
                 });
                 if let (Some(alias), None) = (matched.next(), matched.next()) {
-                    return Ok(alias.to_owned());
+                    return Ok(format!("{}{}", prefix, alias));
                 }
                 return Err(CosveilError::Config(format!(
-                    "ambiguous L3 name '{}'; use a java/go fence or a qualified field, call or type declaration", word)));
+                    "ambiguous L3 name '{}'; use a java/go/python fence or a qualified field, call or type declaration", word)));
             }
-            return Ok(one.to_owned());
+            return Ok(format!("{}{}", prefix, one));
         }
     }
     Ok(stemmer::forward_map_identifier(word, vault, false))

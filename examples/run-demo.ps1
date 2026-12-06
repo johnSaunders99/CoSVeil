@@ -1,5 +1,5 @@
 #requires -Version 5.1
-# Both runs use NEW temporary copies and a public, synthetic passphrase.
+# All runs use NEW temporary copies and a public, synthetic passphrase.
 [CmdletBinding()]
 param([string]$Cosveil = $env:COSVEIL_BIN)
 
@@ -72,12 +72,18 @@ function Invoke-Example($name, $target, $resource, $extension) {
     if (!$mapped.Contains($alias)) { throw 'Chat and exported type names disagree.' }
     $original = Join-Path $repo $target
     $before = [IO.File]::ReadAllText($original)
-    [IO.File]::WriteAllText($edit, $mapped.Replace('return 24', 'return 36'), $utf8)
-    $relative = $edit.Substring($handoff.Length + 1)
-    Copy-Item -LiteralPath $edit -Destination (Join-Path $shadow $relative)
-    Invoke-Veil restore --repo $repo --from $shadow --dry-run
+    $relative = $edit.Substring($handoff.Length + 1).Replace('\', '/')
+    $lines = [IO.File]::ReadAllLines($edit)
+    $line = 0
+    while (!$lines[$line].Contains('return 24')) { $line++ }
+    $n = $line + 1
+    $patch = Join-Path $dir 'reply.diff'
+    $hunk = @("--- a/$relative", "+++ b/$relative", "@@ -$n +$n @@", "-$($lines[$line])", "+$($lines[$line].Replace('return 24', 'return 36'))")
+    [IO.File]::WriteAllText($patch, (($hunk -join "`n") + "`n"), $utf8)
+    Invoke-Veil ingest --repo $repo --from $shadow --patch $patch --dry-run
+    if ([IO.File]::ReadAllText((Join-Path $shadow $relative)) -cne $mapped) { throw 'Preview modified the shadow.' }
     if ([IO.File]::ReadAllText($original) -cne $before) { throw 'Preview modified the original.' }
-    Invoke-Veil restore --repo $repo --from $shadow --apply
+    Invoke-Veil ingest --repo $repo --from $shadow --patch $patch --apply
     if ([IO.File]::ReadAllText($original) -cne $before.Replace('return 24', 'return 36')) { throw 'Incorrect restored source.' }
     $vault = Invoke-Veil vault status --repo $repo --json | ConvertFrom-Json
     if (!$vault.locked) { throw 'The private vault was not left encrypted.' }
@@ -92,7 +98,8 @@ try {
     $env:COSVEIL_PASSPHRASE = 'synthetic-public-demo-only'
     Invoke-Example 'demo-java-spring' 'src/main/java/demo/harbor/MooringPolicy.java' 'src/main/resources' 'java'
     Invoke-Example 'demo-go-service' 'mooring/policy.go' 'settings.properties' 'go'
+    Invoke-Example 'demo-python-fastapi' 'mooring/policy.py' 'contracts/night.proto' 'py'
 } finally {
     [Environment]::SetEnvironmentVariable('COSVEIL_PASSPHRASE', $old, 'Process')
 }
-Write-Host "Both round trips passed. Inspect the two audit.html files under $work; delete that temporary directory when finished."
+Write-Host "Three round trips passed. Inspect the audit.html files under $work; delete that temporary directory when finished."

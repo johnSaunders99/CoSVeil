@@ -3,6 +3,7 @@
 //!
 //! Owned by the `engine` worker.
 
+mod python;
 pub(crate) mod yaml;
 
 use crate::config::Config;
@@ -110,6 +111,8 @@ pub(crate) struct Fields {
     syntax: Vec<Span>,
     // An inline comment between a YAML key and its following indicator is not its value.
     value_comments: Vec<usize>,
+    python: python::Regions,
+    namespaces: Vec<Span>,
     bad_password: Option<&'static str>,
     bad_secret: Option<&'static str>,
 }
@@ -127,6 +130,14 @@ impl Fields {
         let values = self.values.len();
         let syntax = self.syntax.len();
         let comments = self.value_comments.len();
+        if kind == LanguageKind::Python {
+            python::collect(part, offset, self);
+        }
+        if matches!(kind, LanguageKind::Proto | LanguageKind::Java) && RE_INTERNAL_DOMAIN.is_match(part) {
+            let a = crate::lang::analyzer_for(kind).analyze(part, std::path::Path::new(""), &Config::default());
+            self.namespaces.extend(crate::lang::namespace_spans(part, &a).into_iter()
+                .map(|s| Span::new(s.start+offset, s.end+offset)));
+        }
         multiline_fields(part, kind, self);
         language_fields(part, kind, &mut self.values);
         if matches!(kind, LanguageKind::Yaml | LanguageKind::Markdown) {
@@ -1061,6 +1072,9 @@ fn detect(
 
     // Tier 6: High-entropy secret literals
     if config.l1.mask_secrets {
+        fields
+            .python
+            .entropy_candidates(content, config, &mut candidates);
         for cap in RE_QUOTED_LITERAL.captures_iter(content) {
             if let Some(val_m) = cap.get(1) {
                 let val = val_m.as_str();
@@ -1098,6 +1112,8 @@ fn detect(
             candidates.push(CandidateMatch { priority: 3, span: Span::new(m.start(), m.end()), category, raw: raw.to_owned() });
         }
     }
+    let mut python = fields.python;
+    python.clip(content, &mut candidates);
     let syntax = fields.syntax;
     let is_syntax = |span: Span| {
         let i = syntax.partition_point(|h| h.end <= span.start);
@@ -1106,7 +1122,8 @@ fn detect(
     // Exclude spurious assignment values before learning repeats. A real secret
     // learned elsewhere can still be masked inside a YAML comment.
     candidates.retain(|c| {
-        !is_syntax(c.span) && fields.value_comments.binary_search(&c.span.start).is_err()
+        !(c.category == L1Category::InternalDomain && fields.namespaces.iter().any(|s| s.start <= c.span.start && c.span.end <= s.end))
+            && !is_syntax(c.span) && fields.value_comments.binary_search(&c.span.start).is_err()
     });
     if let Some(vault) = chat_vault {
         let mut mentions = Vec::new();

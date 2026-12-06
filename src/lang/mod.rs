@@ -8,6 +8,8 @@ pub mod go;
 pub mod java;
 pub(crate) mod literals;
 pub(crate) mod properties;
+pub mod python;
+pub mod proto;
 pub mod wordlists;
 
 pub use go::{is_go_compiler_directive, is_protected_go_import};
@@ -48,6 +50,8 @@ pub fn analyzer_for(kind: LanguageKind) -> Box<dyn LanguageAnalyzer> {
     match kind {
         LanguageKind::Java => Box::new(java::JavaAnalyzer),
         LanguageKind::Go => Box::new(go::GoAnalyzer),
+        LanguageKind::Python => Box::new(python::PythonAnalyzer),
+        LanguageKind::Proto => Box::new(proto::ProtoAnalyzer),
         other => Box::new(config_text::ConfigTextAnalyzer::new(other)),
     }
 }
@@ -56,10 +60,29 @@ pub fn analyzer_for(kind: LanguageKind) -> Box<dyn LanguageAnalyzer> {
 pub fn analyze_file(source: &str, rel_path: &Path, config: &Config) -> FileAnalysis {
     let kind = LanguageKind::from_path(rel_path);
     let mut analysis = analyzer_for(kind).analyze(source, rel_path, config);
-    if kind.is_source_code() {
+    for sp in python::manifest::syntax(rel_path, source) {
+        analysis
+            .structural_spans
+            .push(("Python packaging key".into(), sp));
+    }
+    if matches!(kind, LanguageKind::Java | LanguageKind::Go | LanguageKind::Python) {
         config_text::embedded_sql_keywords(source, &mut analysis, config);
     }
     analysis
+}
+
+/// Programming-language namespaces are not hostnames. Restrict the exemption
+/// to a parser-confirmed, contiguous dotted identifier; never cover comments,
+/// an arbitrary option value, a URL, a Go import host, or a secret detector.
+pub(crate) fn namespace_spans(src: &str, a: &FileAnalysis) -> Vec<Span> {
+    use crate::types::SymbolKind;
+    a.tokens.iter().filter(|t| t.kind == SymbolKind::Package ||
+        (a.language == Some(LanguageKind::Java) && t.kind == SymbolKind::Import)).map(|t| t.span)
+        .chain(a.structural_spans.iter().filter(|(k,_)| k == "Protobuf Java package").map(|(_,s)| *s))
+        .filter(|s| src[s.start..s.end].trim_end_matches(".*").split('.').all(|part| {
+            let mut b = part.bytes();
+            b.next().map_or(false, |c| c.is_ascii_alphabetic() || c == b'_') && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        })).collect()
 }
 
 /// Collect exact byte spans of AST member-access selector identifiers (e.g., `a.zorbix`,

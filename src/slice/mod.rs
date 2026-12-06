@@ -98,6 +98,7 @@ pub(crate) fn targets(root: &Path, paths: &[String], walked: &[WalkedFile]) -> R
         .map(|f| &f.rel_path)
         .filter(|p| {
             p.file_name().and_then(|n| n.to_str()) == Some("pom.xml")
+                || lang::python::manifest::filename(p)
                 || LanguageKind::from_path(p) == LanguageKind::GoMod
         })
         .cloned()
@@ -152,13 +153,35 @@ pub(crate) fn plan(
         return Ok(output);
     }
     let mut graph = Graph::default();
+    // A protoc include root is supplied by the build, not by the import. Resolve
+    // against inventory only; never open a path taken from an untrusted contract.
+    let mut proto_suffixes = BTreeMap::<PathBuf, Vec<&PathBuf>>::new();
+    for (p, _) in files
+        .iter()
+        .filter(|(p, _)| LanguageKind::from_path(p) == LanguageKind::Proto)
+    {
+        for dir in p.parent().unwrap().ancestors() {
+            proto_suffixes
+                .entry(p.strip_prefix(dir).unwrap().into())
+                .or_default()
+                .push(p);
+        }
+    }
+    let mut ambiguous = BTreeSet::new();
     let mut poms = BTreeSet::new();
+    let mut python_manifests: BTreeMap<&Path, Vec<&PathBuf>> = BTreeMap::new();
+    let py = lang::python::modules::Modules::new(files);
     let mut modules = BTreeMap::new();
     // Even an undecodable manifest is a module boundary. Never claim its package
     // files for an enclosing module; ship the manifest whole and let audit gate it.
     for path in &targets.manifests {
         if LanguageKind::from_path(path) == LanguageKind::GoMod {
             modules.insert(path.parent().unwrap(), (path, None));
+        } else if lang::python::manifest::filename(path) {
+            python_manifests
+                .entry(path.parent().unwrap())
+                .or_default()
+                .push(path);
         } else {
             poms.insert(path.as_path());
         }
@@ -184,6 +207,36 @@ pub(crate) fn plan(
         let file = Key::File(path.clone());
         let dir = path.parent().unwrap();
         match LanguageKind::from_path(path) {
+            LanguageKind::Proto => {
+                for imp in lang::proto::parse(source).analysis.imports {
+                    if imp.is_external_protected
+                        || imp.raw_path.contains('\\')
+                        || imp.raw_path.split('/').any(|c| {
+                            c.is_empty() || c == "." || c == ".." || forbidden_component(c)
+                        })
+                    {
+                        continue;
+                    }
+                    if let Some(paths) = proto_suffixes.get(Path::new(&imp.raw_path)) {
+                        let near = dir
+                            .ancestors()
+                            .map(|d| d.join(&imp.raw_path))
+                            .find(|p| paths.contains(&p));
+                        if let Some(p) = near.as_ref().or_else(|| {
+                            if paths.len() == 1 {
+                                Some(paths[0])
+                            } else {
+                                None
+                            }
+                        }) {
+                            graph.edge(&file, Key::File(p.clone()));
+                        } else {
+                            ambiguous.insert(path.clone());
+                        }
+                    }
+                }
+                continue;
+            }
             LanguageKind::Java => {
                 let tree = parser
                     .parse(source, None)
@@ -247,6 +300,58 @@ pub(crate) fn plan(
                 } else {
                     continue;
                 }
+            }
+            LanguageKind::Python => {
+                for dir in dir.ancestors() {
+                    if let Some(manifests) = python_manifests.get(dir) {
+                        for p in manifests {
+                            graph.edge(&file, Key::File((*p).clone()));
+                        }
+                        if manifests.iter().any(|p| {
+                            matches!(
+                                p.file_name().and_then(|n| n.to_str()),
+                                Some("pyproject.toml" | "setup.py" | "setup.cfg")
+                            )
+                        }) {
+                            break;
+                        }
+                    }
+                }
+                let mut link = |mut name: &str| {
+                    while !name.is_empty() {
+                        for dep in py.paths(path, name) {
+                            graph.edge(&file, Key::File(dep.clone()));
+                        }
+                        match name.rsplit_once('.') {
+                            Some((parent, _)) => name = parent,
+                            None => break,
+                        }
+                    }
+                };
+                // Importing a module executes each ancestor package's __init__.py.
+                link(py.module(path));
+                let tree = lang::python::tree(source).ok_or_else(|| CosveilError::Parse {
+                    path: path.clone(),
+                    message: "cannot read Python import graph".into(),
+                })?;
+                lang::python::visit(tree.root_node(), |n| {
+                    for i in lang::python::imports(n) {
+                        let base = lang::python::name_path(source, i.from.unwrap_or(i.name));
+                        if let Some(fq) = py.absolute(path, &base) {
+                            // link() only queries this project's filtered inventory:
+                            // a local mailbox.py is a dependency; stdlib files never are.
+                            link(&fq);
+                            if i.from.is_some() {
+                                let child =
+                                    format!("{}.{}", fq, lang::python::name_path(source, i.name));
+                                if py.internal(path, &child) {
+                                    link(&child);
+                                }
+                            }
+                        }
+                    }
+                });
+                continue;
             }
             LanguageKind::Go => {
                 let a = lang::analyze_file(source, path, cfg);
@@ -326,7 +431,14 @@ pub(crate) fn plan(
             todo.extend(edges);
         }
         if let Key::File(path) = key {
-            let code = LanguageKind::from_path(&path).is_source_code();
+            if ambiguous.contains(&path) {
+                return Err(CosveilError::Config(format!(
+                    "ambiguous protobuf import in '{}'; use explicit --only paths with --deps none",
+                    path.display()
+                )));
+            }
+            let code = LanguageKind::from_path(&path).is_source_code()
+                && !lang::python::manifest::filename(&path);
             output
                 .entry(path)
                 .or_insert(if code && mode == DependencyMode::Skeleton {

@@ -118,29 +118,30 @@ pub(crate) fn read_inputs(root: &Path, cfg: &Config) -> Result<Vec<(PathBuf, Str
 }
 
 pub(crate) fn known_oss_word(term: &str) -> bool {
-    matches!(
-        term,
-        "alibaba"
-            | "nacos"
-            | "dubbo"
-            | "hutool"
-            | "fastjson"
-            | "rocketmq"
-            | "gin"
-            | "gonic"
-            | "gorm"
-            | "viper"
-            | "zap"
-            | "cobra"
-            | "redisson"
-            | "sentinel"
-            | "seata"
-            | "mybatis"
-            | "springframework"
-            | "projectlombok"
-            | "lombok"
-            | "spf13"
-    )
+    lang::python::known_package(term)
+        || matches!(
+            term,
+            "alibaba"
+                | "nacos"
+                | "dubbo"
+                | "hutool"
+                | "fastjson"
+                | "rocketmq"
+                | "gin"
+                | "gonic"
+                | "gorm"
+                | "viper"
+                | "zap"
+                | "cobra"
+                | "redisson"
+                | "sentinel"
+                | "seata"
+                | "mybatis"
+                | "springframework"
+                | "projectlombok"
+                | "lombok"
+                | "spf13"
+        )
 }
 
 fn segments(s: &str) -> impl Iterator<Item = (usize, String)> + '_ {
@@ -169,6 +170,7 @@ struct Index {
     terms: BTreeMap<String, Finding>,
     maven: Vec<(String, String)>,
     go_requires: BTreeSet<String>,
+    python_requires: BTreeSet<String>,
     owned_groups: BTreeSet<String>,
     secret_words: BTreeSet<String>,
     internal_modules: BTreeSet<String>,
@@ -258,11 +260,27 @@ impl Index {
             self.internal_modules.extend(lang::go::module_prefixes(raw));
         }
         let a = lang::analyze_file(&source, path, cfg);
+        if kind == LanguageKind::Proto {
+            if let Some(go) = lang::proto::parse(&source).go_package {
+                self.internal_modules.insert(go.split(';').next().unwrap().into());
+            }
+        }
+        let manifest = lang::python::manifest::Manifest::read(path, &source);
+        self.python_requires.extend(manifest.deps);
         let mut seen = BTreeSet::new();
         let mut add = |s: &str, at: usize, c, signal: &str, role: &str| {
             self.record(&mut seen, at, s, c, signal, role, cfg)
         };
         use Category::*;
+        for name in &manifest.projects {
+            add(
+                name,
+                source.find(name).unwrap_or(0),
+                OrgOrProject,
+                "Python distribution name",
+                "project coordinate",
+            );
+        }
 
         let is_pom = path
             .file_name()
@@ -272,7 +290,12 @@ impl Index {
         let mut groups = Vec::new();
         for (signal, span) in &a.structural_spans {
             let s = &source[span.start..span.end];
-            if signal == "Java table annotation"
+            if matches!(
+                signal.as_str(),
+                "Python schema field" | "Python schema name" | "Python SQL relation"
+            ) {
+                add(s, span.start, DomainEntity, signal, "field or relation");
+            } else if signal == "Java table annotation"
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
             {
@@ -516,6 +539,9 @@ pub fn discover(files: &[(PathBuf, String)], cfg: &Config) -> Discovery {
         i.scan(path, src, cfg);
     }
     let mut dependencies = BTreeSet::new();
+    if files.iter().any(|(p, _)| LanguageKind::from_path(p) == LanguageKind::Proto) {
+        dependencies.extend(lang::proto::GENERATOR_WORDS.iter().map(|w| w.to_string()));
+    }
     let mut imports = BTreeSet::new();
     for (g, a) in i.maven {
         // A coordinate is not proof of OSS provenance. Never grant broad trust to
@@ -542,6 +568,19 @@ pub fn discover(files: &[(PathBuf, String)], cfg: &Config) -> Discovery {
             imports.insert(g.clone());
         }
         dependencies.extend(segments(&g).chain(segments(&a)).map(|(_, t)| t));
+    }
+    for name in i.python_requires {
+        if !i.secret_words.contains(&name)
+            && !segments(&name).any(|(_, s)| {
+                i.terms
+                    .get(&s)
+                    .map_or(false, |f| f.category == Category::OrgOrProject)
+            })
+        {
+            dependencies.insert(name.clone());
+            dependencies.extend(segments(&name).map(|(_, s)| s));
+            imports.insert(name.replace('-', "_"));
+        }
     }
     for path in i.go_requires {
         if !path

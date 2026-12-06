@@ -97,6 +97,8 @@ impl IsolatedGitEnv {
         }
         cmd.current_dir(cwd)
             .env_remove(crate::vault::DEFAULT_ENV)
+            .env_remove(crate::vault::SEAL_ENV)
+            .env_remove(crate::vault::OPEN_ENV)
             .env("GIT_ALLOW_PROTOCOL", "")
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("HOME", &self.home_dir)
@@ -225,21 +227,31 @@ pub(crate) fn metadata_is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     false
 }
 
-/// Verify `.cosveil/` and its metadata files are not symlinks/reparse points.
-pub(crate) fn verify_cosveil_dir_not_symlinked(repo_root: &Path) -> Result<()> {
-    let dir = config::cosveil_dir(repo_root);
-    if is_symlink_or_reparse(&dir)? {
+fn verify_metadata_dir(dir: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(CosveilError::io(dir, e)),
+    };
+    if metadata_is_symlink_or_reparse(&meta) {
         return Err(CosveilError::Config(format!(
             "refusing unsafe '.cosveil' metadata directory '{}': symlink or reparse point detected",
             dir.display()
         )));
     }
-    if dir.exists() && !dir.is_dir() {
+    if !meta.is_dir() {
         return Err(CosveilError::Config(format!(
             "refusing unsafe '.cosveil' path '{}': exists and is not a regular directory",
             dir.display()
         )));
     }
+    Ok(())
+}
+
+/// Verify `.cosveil/` and its metadata files are not symlinks/reparse points.
+pub(crate) fn verify_cosveil_dir_not_symlinked(repo_root: &Path) -> Result<()> {
+    let dir = config::cosveil_dir(repo_root);
+    verify_metadata_dir(&dir)?;
     for file_path in [
         config_path(repo_root),
         vault_path(repo_root),
@@ -303,11 +315,81 @@ pub fn run_init(opts: &InitOptions) -> Result<InitReport> {
     run_init_with_force(opts, false)
 }
 
+/// The ignore rule and the vault are one init transaction. Even an initializer
+/// that would not edit an existing rule must not adopt another's uncommitted rule.
+struct InitGuard {
+    lock: PathBuf,
+    created_parent: bool,
+}
+
+impl InitGuard {
+    fn acquire(repo: &Path) -> Result<Self> {
+        use std::io::ErrorKind;
+        let dir = config::cosveil_dir(repo);
+        let lock = dir.join("init.write-lock");
+        let busy = || {
+            CosveilError::Config(
+                "init already in progress; retry later. After an interruption, remove the empty \
+             .cosveil/init.write-lock directory only when no init is running"
+                    .into(),
+            )
+        };
+
+        // A busy caller need not even inspect the vault. Never follow a linked
+        // metadata directory, and never steal an existing lock on timeout.
+        verify_metadata_dir(&dir)?;
+        match fs::symlink_metadata(&lock) {
+            Ok(_) => return Err(busy()),
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            Err(e) => return Err(CosveilError::io(&lock, e)),
+        }
+        verify_cosveil_dir_not_symlinked(repo)?;
+        let created_parent = match fs::create_dir(&dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                verify_metadata_dir(&dir)?;
+                false
+            }
+            Err(e) => return Err(CosveilError::io(&dir, e)),
+        };
+        // This mkdir, not either preflight check, decides who owns the lock.
+        match fs::create_dir(&lock) {
+            Ok(()) => Ok(Self {
+                lock,
+                created_parent,
+            }),
+            Err(e) => {
+                if created_parent {
+                    let _ = fs::remove_dir(&dir); // succeeds only if still empty
+                }
+                if e.kind() == ErrorKind::AlreadyExists {
+                    Err(busy())
+                } else {
+                    Err(CosveilError::io(&lock, e))
+                }
+            }
+        }
+    }
+}
+
+impl Drop for InitGuard {
+    fn drop(&mut self) {
+        if fs::remove_dir(&self.lock).is_ok() && self.created_parent {
+            // Never recursively remove metadata, a successor's lock, or a
+            // directory which existed before this initialization.
+            if let Some(dir) = self.lock.parent() {
+                let _ = fs::remove_dir(dir);
+            }
+        }
+    }
+}
+
 /// Initialize CoSVeil inside `opts.repo_root`.
 ///
 /// Safety guarantees:
 /// - Rejects symlinked / reparse-point `.cosveil/` dirs, metadata files, and `.gitignore`.
 /// - Refuses initialization if any file under `.cosveil/` is already tracked in Git.
+/// - Holds an exclusive init guard from before inspecting ignore rules through publication or rollback.
 /// - Establishes effective `.gitignore` protection BEFORE creating or saving `.cosveil/vault.json`.
 /// - When `force` is `false`, preserves existing config/vault/shadow-state; when `true`, resets them.
 pub fn run_init_with_force(opts: &InitOptions, force: bool) -> Result<InitReport> {
@@ -318,8 +400,8 @@ pub fn run_init_with_force(opts: &InitOptions, force: bool) -> Result<InitReport
         )));
     }
 
-    // 1. Reject symlink/reparse-point `.cosveil` and `.gitignore` BEFORE reading or writing anything.
-    verify_cosveil_dir_not_symlinked(&opts.repo_root)?;
+    // Keep this binding alive across all early returns and with_gitignore_entry's rollback.
+    let _init_guard = InitGuard::acquire(&opts.repo_root)?;
     let gitignore_path = opts.repo_root.join(".gitignore");
     if is_symlink_or_reparse(&gitignore_path)? {
         return Err(CosveilError::Config(format!(
@@ -345,7 +427,8 @@ pub fn run_init_with_force(opts: &InitOptions, force: bool) -> Result<InitReport
     let reserved = wordlists::reserved_words_set(&config.protected_words);
     config.validate(&reserved)?;
 
-    let mut vault = if v_path.is_file() {
+    let vault_existed = v_path.is_file();
+    let mut vault = if vault_existed {
         if force {
             Vault::reset_existing(&opts.repo_root)?
         } else {
@@ -354,6 +437,7 @@ pub fn run_init_with_force(opts: &InitOptions, force: bool) -> Result<InitReport
     } else {
         Vault::new_fresh(&opts.repo_root)
     };
+    vault.check_write_provider()?;
 
     // 3. Scan repository deterministically (fail-closed on unreadable/non-UTF-8 `.gitignore`).
     let walked_files = walk_repo_files(&opts.repo_root, &config, None)?;
@@ -397,30 +481,26 @@ pub fn run_init_with_force(opts: &InitOptions, force: bool) -> Result<InitReport
 
     // 4. Establish effective `.gitignore` protection FIRST — before writing any secret vault to disk!
     //    If updating `.gitignore` fails, return immediately without creating `.cosveil/vault.json`.
-    let gitignore_updated = ensure_gitignore_entry(&opts.repo_root)?;
-
-    let metadata = vec![format!("{}/vault.json", COSVEIL_DIR)];
-    if !IgnoreQuery::new(&opts.repo_root)?
-        .ignored(&opts.repo_root, &metadata)?
-        .contains(&metadata[0])
-    {
-        return Err(CosveilError::Config(
-            "Git does not ignore .cosveil/vault.json; no vault written".into(),
-        ));
-    }
-    // Re-check metadata safety directly before persisting.
-    verify_cosveil_dir_not_symlinked(&opts.repo_root)?;
-
-    let dir = config::cosveil_dir(&opts.repo_root);
-    fs::create_dir_all(&dir).map_err(|e| CosveilError::io(&dir, e))?;
-
-    if force || !config_existed {
-        config.save(&opts.repo_root)?;
-    }
-    vault.save(&opts.repo_root)?;
-    if force || !state_path.is_file() {
-        ShadowStateStore::default().save(&opts.repo_root)?;
-    }
+    let gitignore_updated = with_gitignore_entry(&opts.repo_root, || {
+        let metadata = vec![format!("{}/vault.json", COSVEIL_DIR)];
+        if !IgnoreQuery::new(&opts.repo_root)?
+            .ignored(&opts.repo_root, &metadata)?
+            .contains(&metadata[0])
+        {
+            return Err(CosveilError::Config(
+                "Git does not ignore .cosveil/vault.json; no vault written".into(),
+            ));
+        }
+        verify_cosveil_dir_not_symlinked(&opts.repo_root)?;
+        vault.save_and_publish(&opts.repo_root, vault_existed, || {
+            publish_init_metadata(
+                &opts.repo_root,
+                &config,
+                force || !config_existed,
+                force || !state_path.is_file(),
+            )
+        })
+    })?;
 
     Ok(InitReport {
         repo_root: opts.repo_root.clone(),
@@ -433,6 +513,49 @@ pub fn run_init_with_force(opts: &InitOptions, force: bool) -> Result<InitReport
         config_path: cfg_path,
         vault_path: v_path,
     })
+}
+
+/// State publication is atomic. If it fails after publishing the config,
+/// restore that file too before the vault guard restores its old envelope.
+fn publish_init_metadata(
+    repo: &Path,
+    cfg: &Config,
+    write_config: bool,
+    write_state: bool,
+) -> Result<()> {
+    let path = config_path(repo);
+    let previous = if write_config && write_state {
+        match fs::read(&path) {
+            Ok(bytes) => Some(crate::crypto::Secret(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(CosveilError::io(&path, e)),
+        }
+    } else {
+        None
+    };
+    if write_config {
+        let data = toml::to_string_pretty(cfg)
+            .map_err(|_| CosveilError::Config("could not serialize init config".into()))?;
+        config::atomic_write(&path, data.as_bytes())?;
+    }
+    if write_state {
+        if let Err(err) = ShadowStateStore::default().save(repo) {
+            if write_config {
+                let restored = match previous {
+                    Some(old) => config::atomic_write(&path, &old.0),
+                    None => fs::remove_file(&path).map_err(|e| CosveilError::io(&path, e)),
+                };
+                if let Err(recovery) = restored {
+                    return Err(CosveilError::Config(format!(
+                        "{}; config rollback failed: {}",
+                        err, recovery
+                    )));
+                }
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 /// Reconcile user-pinned entries from `config.stem_glossary` into `vault`.
@@ -501,24 +624,32 @@ fn remove_stem_entry(vault: &mut Vault, orig: &str) {
 /// Returns `true` if `.gitignore` was created or modified. Fails closed if `.gitignore` is
 /// a symlink, unreadable, or invalid UTF-8.
 pub fn ensure_gitignore_entry(repo_root: &Path) -> Result<bool> {
-    let gitignore_path = repo_root.join(".gitignore");
-    if is_symlink_or_reparse(&gitignore_path)? {
-        return Err(CosveilError::Config(format!(
-            "refusing to modify symlinked '.gitignore' at '{}'",
-            gitignore_path.display()
-        )));
-    }
-    if !gitignore_path.exists() {
-        fs::write(&gitignore_path, ".cosveil/\n")
-            .map_err(|e| CosveilError::io(&gitignore_path, e))?;
-        return Ok(true);
-    }
+    with_gitignore_entry(repo_root, || Ok(()))
+}
 
-    let raw_bytes = fs::read(&gitignore_path).map_err(|e| CosveilError::io(&gitignore_path, e))?;
-    let raw = std::str::from_utf8(&raw_bytes).map_err(|e| {
+fn gitignore_snapshot(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(CosveilError::io(path, e)),
+        Ok(m) if !m.is_file() || metadata_is_symlink_or_reparse(&m) => {
+            Err(CosveilError::Config(format!(
+                "refusing non-regular or symlinked '.gitignore' at '{}'",
+                path.display()
+            )))
+        }
+        Ok(_) => fs::read(path)
+            .map(Some)
+            .map_err(|e| CosveilError::io(path, e)),
+    }
+}
+
+fn with_gitignore_entry(repo: &Path, publish: impl FnOnce() -> Result<()>) -> Result<bool> {
+    let path = repo.join(".gitignore");
+    let before = gitignore_snapshot(&path)?;
+    let raw = std::str::from_utf8(before.as_deref().unwrap_or_default()).map_err(|e| {
         CosveilError::Config(format!(
             "failed to read '{}': invalid UTF-8 ({})",
-            gitignore_path.display(),
+            path.display(),
             e
         ))
     })?;
@@ -541,26 +672,81 @@ pub fn ensure_gitignore_entry(repo_root: &Path) -> Result<bool> {
         }
     }
     if protected {
+        publish()?;
         return Ok(false);
     }
 
     let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut updated = raw.to_string();
-    if !updated.is_empty() && !updated.ends_with('\n') {
-        updated.push_str(newline);
+    let mut suffix = String::new();
+    if !raw.is_empty() && !raw.ends_with('\n') {
+        suffix.push_str(newline);
     }
-    updated.push_str(COSVEIL_DIR);
-    updated.push('/');
-    updated.push_str(newline);
+    suffix.push_str(COSVEIL_DIR);
+    suffix.push('/');
+    suffix.push_str(newline);
     if vault_negated {
         // Defeat trailing file-level negations (e.g. `!.cosveil/vault.json`) explicitly too.
-        updated.push_str(COSVEIL_DIR);
-        updated.push_str("/*");
-        updated.push_str(newline);
+        suffix.push_str(COSVEIL_DIR);
+        suffix.push_str("/*");
+        suffix.push_str(newline);
     }
 
-    fs::write(&gitignore_path, updated).map_err(|e| CosveilError::io(&gitignore_path, e))?;
+    // Append in place: retain the user's original bytes, file permissions and
+    // links. Exclusive creation avoids truncating a newly appeared file.
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .create_new(before.is_none())
+        .open(&path)
+        .map_err(|e| CosveilError::io(&path, e))?;
+    let write = file
+        .write_all(suffix.as_bytes())
+        .map_err(|e| CosveilError::io(&path, e));
+    drop(file);
+    let partial = write.is_err();
+    if let Err(err) = write.and_then(|_| publish()) {
+        if let Err(recovery) =
+            undo_gitignore_append(&path, before.as_deref(), suffix.as_bytes(), partial)
+        {
+            return Err(CosveilError::Config(format!(
+                "{}; .gitignore rollback failed: {}",
+                err, recovery
+            )));
+        }
+        return Err(err);
+    }
     Ok(true)
+}
+
+fn undo_gitignore_append(
+    path: &Path,
+    before: Option<&[u8]>,
+    suffix: &[u8],
+    partial: bool,
+) -> Result<()> {
+    let current = gitignore_snapshot(path)?;
+    if current.as_deref() == before {
+        return Ok(());
+    }
+    let original = before.unwrap_or_default();
+    let ours = current
+        .as_deref()
+        .and_then(|bytes| bytes.strip_prefix(original))
+        .map_or(false, |tail| {
+            tail == suffix || (partial && suffix.starts_with(tail))
+        });
+    if !ours {
+        return Err(CosveilError::Config(
+            ".gitignore changed during init; refusing to discard intervening edits".into(),
+        ));
+    }
+    match before {
+        Some(_) => fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_len(original.len() as u64)),
+        None => fs::remove_file(path),
+    }
+    .map_err(|e| CosveilError::io(path, e))
 }
 
 /// A deterministic walked file entry relative to a repository or shadow root.
@@ -936,6 +1122,26 @@ mod tests {
         assert_eq!(content, "target/\r\n*.class\r\n.cosveil/\r\n");
 
         assert!(!ensure_gitignore_entry(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn gitignore_rollback_only_undoes_our_append() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(".gitignore");
+        let before = b"local/\r\n";
+        let suffix = b".cosveil/\r\n";
+        fs::write(&path, [before.as_slice(), &suffix[..3]].concat()).unwrap();
+        undo_gitignore_append(&path, Some(before), suffix, true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let edited = b"local/\r\n.cosveil/\r\nother/\r\n";
+        let err = with_gitignore_entry(dir.path(), || {
+            fs::write(&path, edited).unwrap();
+            Err(CosveilError::Config("publication failed".into()))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("refusing to discard intervening edits"));
+        assert_eq!(fs::read(&path).unwrap(), edited);
     }
 
     #[test]

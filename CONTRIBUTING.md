@@ -25,6 +25,10 @@ Run the gates from the checkout root. The [test profile](.cargo/config.toml) use
 
 Use a C compiler, Git, Go 1.17+, a JDK with `javac` and Python 3 with SQLite 3.25+ for the complete suite. With build inputs already cached, set `CARGO_NET_OFFLINE=true`, `GOPROXY=off` and `GOSUMDB=off` for disconnected checks. For release tooling, also run `python -B -m unittest discover -s tests -p test_release.py`. Distribution builds use Rust 1.85.1 and `.github/release.py`; a normal MSRV release build is not the path-clean archive.
 
+For a dependency change, run `python .github/check_lock_msrv.py --probe` on Rust 1.64. It checks the entire lock, not just your target. A package with no manifest floor needs a version-specific entry in [.github/msrv-evidence.txt](.github/msrv-evidence.txt); record upstream README/CI evidence when available rather than treating a successful compile as an upstream support policy.
+
+The Java accessor regression always type-checks a mapped client with `javac`. To regenerate its classes from the mapped schema instead of the offline signature fixture, set `COSVEIL_TEST_PROTOC` and `COSVEIL_TEST_PROTOBUF_JAR` to absolute paths to a matching local compiler and Java runtime JAR. Run `cargo test --locked --test e2e_proto java_generated_collection`. Neither tool is used by CoSVeil itself.
+
 Use a fixed seed for generated cases, cover error paths without touching live data, and assert the original bytes after refusal or preview. Keep benchmark setup separate from measured CLI time; report the profile, hardware, data shape and a real measurement. Do not weaken existing assertions to make CI green.
 
 ## Submitting

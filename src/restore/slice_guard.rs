@@ -92,26 +92,35 @@ pub(super) fn verify_skeletons(shadow: &Path, state: &ShadowExportState) -> Resu
 /// Lookup by a folded candidate first, then check actual directory casing.
 /// A file may not replace an omitted name, descend through it, or cover its
 /// descendants. Ignored directories are represented by their root alone.
-struct ReservedNames<'a>(BTreeMap<String, Vec<&'a str>>);
+pub(super) struct ReservedNames<'a> {
+    names: BTreeMap<String, Vec<&'a str>>,
+    objects: Option<object_guard::Reservations>,
+}
 
 impl<'a> ReservedNames<'a> {
-    fn new(paths: impl Iterator<Item = &'a str>) -> Self {
+    pub(super) fn new(paths: impl Iterator<Item = &'a str>) -> Self {
         let mut map = BTreeMap::new();
         for p in paths {
             map.entry(case_key(p, false))
                 .or_insert_with(Vec::new)
                 .push(p);
         }
-        Self(map)
+        Self {
+            names: map,
+            objects: None,
+        }
     }
-    fn overlaps(&self, dest: &str, fs: &mut DestinationIdentity) -> Result<bool> {
+    pub(super) fn overlaps(&mut self, dest: &str, fs: &mut DestinationIdentity) -> Result<bool> {
+        if self.names.is_empty() {
+            return Ok(false);
+        }
         let folded = case_key(dest, false);
         for len in folded
             .match_indices('/')
             .map(|(n, _)| n)
             .chain(std::iter::once(folded.len()))
         {
-            if let Some(names) = self.0.get(&folded[..len]) {
+            if let Some(names) = self.names.get(&folded[..len]) {
                 for name in names {
                     if fs.overlapping(dest, name)? {
                         return Ok(true);
@@ -121,7 +130,7 @@ impl<'a> ReservedNames<'a> {
         }
         let prefix = format!("{}/", folded);
         for (_, names) in self
-            .0
+            .names
             .range(prefix.clone()..)
             .take_while(|(k, _)| k.starts_with(&prefix))
         {
@@ -131,7 +140,13 @@ impl<'a> ReservedNames<'a> {
                 }
             }
         }
-        Ok(false)
+        if self.objects.is_none() {
+            self.objects = Some(object_guard::Reservations::new(
+                fs,
+                self.names.values().flatten().copied(),
+            )?);
+        }
+        self.objects.as_ref().unwrap().overlaps(fs, dest)
     }
 }
 

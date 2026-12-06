@@ -1,5 +1,5 @@
 #!/bin/sh
-# Both runs use NEW temporary copies and a public, synthetic passphrase.
+# All runs use NEW temporary copies and a public, synthetic passphrase.
 set -eu
 umask 077
 here=$(CDPATH='' cd -P "$(dirname "$0")" && pwd)
@@ -72,13 +72,15 @@ example() (
     [ "$(wc -l < "$dir/rules.txt")" -eq 1 ] || fail 'Expected exactly one editable capacity rule.'
     IFS= read -r edit < "$dir/rules.txt"
     grep -Fq "$alias_name" "$edit" || fail 'Chat and exported type names disagree.'
-    edit_capacity "$edit" > "$dir/edited"
-    cp "$dir/edited" "$edit"
-    cp "$edit" "$shadow/${edit#"$handoff"/}"
+    rel=${edit#"$handoff"/}
+    # Simulate the small unified diff a web reviewer would return, in shadow vocabulary.
+    printf '%s\n' "--- a/$rel" "+++ b/$rel" > "$dir/reply.diff"
+    awk '/return 24/ { sub(/\r$/, ""); old=$0; sub(/return 24/, "return 36"); printf "@@ -%d +%d @@\n-%s\n+%s\n", NR, NR, old, $0 }' "$edit" >> "$dir/reply.diff"
     edit_capacity "$repo/$target" > "$dir/expected"
-    "$bin" restore --repo "$repo" --from "$shadow" --dry-run
+    "$bin" ingest --repo "$repo" --from "$shadow" --patch "$dir/reply.diff" --dry-run
+    cmp "$edit" "$shadow/$rel" || fail 'Preview modified the shadow.'
     cmp "$repo/$target" "$here/$name/$target" || fail 'Preview modified the original.'
-    "$bin" restore --repo "$repo" --from "$shadow" --apply
+    "$bin" ingest --repo "$repo" --from "$shadow" --patch "$dir/reply.diff" --apply
     cmp "$repo/$target" "$dir/expected" || fail 'Incorrect restored source.'
     "$bin" vault status --repo "$repo" > "$dir/vault-status.txt"
     grep -q '^Vault: locked ' "$dir/vault-status.txt" || fail 'Vault did not remain locked.'
@@ -87,4 +89,5 @@ example() (
 
 example demo-java-spring src/main/java/demo/harbor/MooringPolicy.java src/main/resources java
 example demo-go-service mooring/policy.go settings.properties go
-printf 'Both round trips passed. Inspect the two audit.html files under %s; delete that temporary directory when finished.\n' "$work"
+example demo-python-fastapi mooring/policy.py contracts/night.proto py
+printf 'Three round trips passed. Inspect the audit.html files under %s; delete that temporary directory when finished.\n' "$work"

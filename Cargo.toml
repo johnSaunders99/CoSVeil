@@ -1,6 +1,6 @@
 [package]
 name = "cosveil"
-version = "1.3.1"
+version = "2.0.0"
 edition = "2021"
 rust-version = "1.64"
 description = "CoSVeil (CodeSyncVeil) - Offline reversible codebase anonymizer for AI coding tools"
@@ -17,11 +17,25 @@ walkdir = "=2.3.3"
 sha2 = "=0.10.6"
 hmac = "=0.12.1"
 hex = "=0.4.3"
+chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
+# Enable state wiping on the AEAD's Poly1305 backend as well as its ChaCha20 backend.
+poly1305 = { version = "=0.8.0", default-features = false, features = ["zeroize"] }
+pbkdf2 = { version = "=0.12.2", default-features = false, features = ["hmac"] }
+getrandom = "=0.2.15"
+zeroize = "=1.8.1"
 thiserror = "=1.0.49"
 anyhow = "=1.0.75"
 similar = "=2.3.0"
 tree-sitter = "=0.20.9"
 tree-sitter-java = "=0.20.2"
 tree-sitter-go = "=0.20.0"
+tree-sitter-python = "=0.20.4"
 
 tempfile = "=3.6.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.183"
+
+# Upstream 0.20.4 pins a Rust 1.65 runtime; its ABI-14 parser also runs on 0.20.9.
+[patch.crates-io]
+tree-sitter-python = { path = "vendor/tree-sitter-python-0.20.4" }

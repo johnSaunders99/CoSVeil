@@ -53,13 +53,64 @@ fn replacement(node: Node, java: bool) -> Option<(std::ops::Range<usize>, &'stat
     }
 }
 
+/// Python has no closing brace. Comments immediately after the colon or after the last
+/// statement can be tree-sitter extras *outside* the block. Consume those too, but not
+/// a following module/class-level comment. A one-line suite is legal at any indentation.
+fn python_body(body: Node, source: &str) -> Option<(std::ops::Range<usize>, &'static str)> {
+    // Visit the body node, not the declaration. Defaults, annotations and
+    // decorators may themselves contain lambdas and must be visited first.
+    let n = body.parent()?;
+    if !matches!(n.kind(), "function_definition" | "lambda")
+        || n.child_by_field_name("body") != Some(body)
+    {
+        return None;
+    }
+    let mut c = n.walk();
+    let colon = n.children(&mut c).find(|p| p.kind() == ":")?;
+    if n.kind() == "lambda" {
+        return Some((colon.end_byte()..body.end_byte(), " None"));
+    }
+    let mut end = body.end_byte();
+    let line = &source[end..].split(&['\r', '\n'][..]).next().unwrap_or("");
+    if line.trim_start().starts_with('#') || line.trim().is_empty() {
+        end += line.len();
+    }
+    let start = source[..n.start_byte()].rfind('\n').map_or(0, |x| x + 1);
+    let indent = |s: &str| {
+        s.bytes()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .fold(0, |n, b| if b == b'\t' { (n / 8 + 1) * 8 } else { n + 1 })
+    };
+    let outer = indent(&source[start..n.start_byte()]);
+    let mut at = end;
+    for row in source[end..].split_inclusive('\n') {
+        let code = row.trim_end_matches(&['\r', '\n'][..]);
+        if !code.trim().is_empty() {
+            if !code.trim_start().starts_with('#') || indent(code) <= outer {
+                break;
+            }
+            end = at + code.len();
+        }
+        at += row.len();
+    }
+    Some((
+        colon.end_byte()..end,
+        " raise NotImplementedError(\"cosveil:skeleton\")",
+    ))
+}
+
 /// Parse *mapped* text: L1 and L3 have already changed byte offsets. Copy only
 /// intervals outside the disjoint body spans; never fall back to shipping full code.
 pub(crate) fn skeletonize(source: &str, kind: LanguageKind, path: &Path) -> Result<String> {
+    if kind == LanguageKind::Proto {
+        return crate::lang::proto::skeleton(source, path);
+    }
     let java = kind == LanguageKind::Java;
     let mut parser = Parser::new();
     parser
-        .set_language(if java {
+        .set_language(if kind == LanguageKind::Python {
+            tree_sitter_python::language()
+        } else if java {
             tree_sitter_java::language()
         } else {
             tree_sitter_go::language()
@@ -78,7 +129,12 @@ pub(crate) fn skeletonize(source: &str, kind: LanguageKind, path: &Path) -> Resu
     let mut cursor = tree.walk();
     loop {
         let n = cursor.node();
-        if let Some((body, stub)) = replacement(n, java) {
+        let edit = if kind == LanguageKind::Python {
+            python_body(n, source)
+        } else {
+            replacement(n, java)
+        };
+        if let Some((body, stub)) = edit {
             out.push_str(&source[at..body.start]);
             out.push_str(stub);
             at = body.end;

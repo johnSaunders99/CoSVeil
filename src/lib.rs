@@ -14,6 +14,7 @@ pub mod cli;
 pub mod discovery;
 mod classify;
 mod handoff;
+mod ingest;
 mod status;
 mod pinyin;
 pub mod config;
@@ -40,5 +41,5 @@ pub use types::{
 };
 pub use vault::{BijectiveMap, Vault};
 
-/// The CLI and audit certificate use the same version as the Cargo package.
+/// Single version source for the CLI, release archive check, and audit certificate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

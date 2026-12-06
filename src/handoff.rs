@@ -109,6 +109,9 @@ fn walk(source: &Path, stage: Option<&Path>) -> Result<()> {
             return Err(invalid("handoff refuses symlinks and reparse points"));
         }
         let name = e.file_name().to_string_lossy();
+        if name.to_ascii_lowercase().starts_with(".cosveil-backup-ingest-") {
+            return Err(invalid("handoff refuses ingest recovery data; finish recovery locally first"));
+        }
         if name.eq_ignore_ascii_case(".git") {
             if stage.is_some() && e.depth() == 1 && name == ".git" && meta.is_dir() {
                 it.skip_current_dir();

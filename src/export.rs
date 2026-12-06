@@ -131,6 +131,7 @@ pub fn run_export_with_selection(
     config.validate(&reserved)?;
 
     let mut vault = Vault::load(&opts.repo_root)?;
+    vault.check_write_provider()?;
     let existing_state_store = ShadowStateStore::load_or_default(&opts.repo_root)?;
 
     // S1 pre-flight guard: verify destination safety BEFORE touching anything on disk.
@@ -239,6 +240,8 @@ pub fn run_export_with_selection(
     }
     let definitions = if level == AnonymizationLevel::L3 {
         crate::l3::build(&text_pairs, &config, &mut vault)?
+    } else if level == AnonymizationLevel::L2 {
+        crate::l3::python_plan(&text_pairs, &config, &mut vault, false)?
     } else {
         BTreeMap::new()
     };
@@ -494,7 +497,7 @@ fn commit_staged_shadow_and_state(
     export_state.omitted_paths = omitted_paths;
 
     state_store.upsert_export(export_state);
-    let persist = vault.save_with_state(repo_root, || state_store.save(repo_root));
+    let persist = vault.save_and_publish(repo_root, true, || state_store.save(repo_root));
     match persist {
         Ok(path) => {
             staging_guard.disarm();

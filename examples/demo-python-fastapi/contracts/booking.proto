@@ -1,0 +1,9 @@
+syntax = "proto3";
+package demo.mooring;
+option java_package = "demo.mooring";
+option go_package = "example.com/demo/mooring";
+
+// 夜班只計算已預留的泊位。
+message MooringBooking {
+  int32 reserved_count = 1;
+}

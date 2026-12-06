@@ -55,7 +55,8 @@ impl LanguageAnalyzer for ConfigTextAnalyzer {
             LanguageKind::Markdown | LanguageKind::PlainText => {
                 analyze_plain_text(source, config, &protected_idents_lower, &mut analysis)
             }
-            LanguageKind::Java | LanguageKind::Go | LanguageKind::Binary => {}
+            LanguageKind::Java | LanguageKind::Go | LanguageKind::Python | LanguageKind::Proto | LanguageKind::Binary => {
+            }
         }
 
         analysis
@@ -279,23 +280,43 @@ pub(crate) fn embedded_sql_keywords(source: &str, analysis: &mut FileAnalysis, c
     });
     for s in &analysis.strings {
         let literal = &source[s.span.start..s.span.end];
-        let width = if literal.starts_with("\"\"\"") { 3 } else { 1 };
-        if literal.len() <= width * 2
+        let py = analysis.language == Some(LanguageKind::Python);
+        let prefix = if py {
+            literal.find(&['\'', '"'][..]).unwrap_or(0)
+        } else {
+            0
+        };
+        let width = if literal[prefix..].starts_with("\"\"\"")
+            || (py && literal[prefix..].starts_with("'''"))
+        {
+            3
+        } else {
+            1
+        };
+        if literal.len() <= prefix + width * 2
             || !literal.is_char_boundary(width)
             || !literal.is_char_boundary(literal.len() - width)
         {
             continue;
         }
-        let body = &literal[width..literal.len() - width];
+        let body = &literal[prefix + width..literal.len() - width];
         if START.is_match(body) {
             let mut sql = FileAnalysis::default();
             analyze_sql(
                 body,
-                s.span.start + width,
+                s.span.start + prefix + width,
                 config,
                 &HashSet::new(),
                 &mut sql,
             );
+            if py {
+                super::python::schema::embedded(
+                    body,
+                    s.span.start + prefix + width,
+                    &sql,
+                    &mut analysis.structural_spans,
+                );
+            }
             analysis.sql_keywords.extend(sql.sql_keywords);
         }
     }

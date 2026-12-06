@@ -12,3 +12,9 @@ demo-go-service/mooring/booking.go
 demo-go-service/mooring/policy.go
 demo-go-service/mooring/query.go
 demo-go-service/settings.properties
+demo-python-fastapi/contracts/night.proto
+demo-python-fastapi/contracts/booking.proto
+demo-python-fastapi/mooring/__init__.py
+demo-python-fastapi/mooring/booking.py
+demo-python-fastapi/mooring/policy.py
+demo-python-fastapi/requirements.txt

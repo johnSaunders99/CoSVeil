@@ -388,6 +388,15 @@ fn l3_target_edits_and_new_files_reverse_while_skeletons_and_omissions_stay_orig
 
 #[test]
 fn skeleton_conflict_is_unconditional_and_precedes_every_write() {
+    let p = Project::new(GO);
+    p.export(&[
+        "--only", "cmd/main.go", "--deps", "skeleton", "--level", "l1",
+    ])
+    .assert_success("export skeleton baseline");
+    // These are independent edits to the same exported contract. Give each one
+    // its own working files, index and refs at the *recorded* shadow path.
+    let pristine = p._base.path().join("pristine");
+    fs::rename(&p.shadow, &pristine).unwrap();
     for action in [
         "modify",
         "delete",
@@ -397,16 +406,28 @@ fn skeleton_conflict_is_unconditional_and_precedes_every_write() {
         "hidden edit",
         "staged only",
     ] {
-        let p = Project::new(GO);
-        p.export(&[
-            "--only",
-            "cmd/main.go",
-            "--deps",
-            "skeleton",
-            "--level",
-            "l1",
-        ])
-        .assert_success(action);
+        for entry in walkdir::WalkDir::new(&pristine) {
+            let entry = entry.unwrap();
+            let to = p.shadow.join(entry.path().strip_prefix(&pristine).unwrap());
+            if entry.file_type().is_dir() {
+                fs::create_dir(to).unwrap();
+            } else {
+                assert!(entry.file_type().is_file());
+                fs::copy(entry.path(), to).unwrap();
+            }
+        }
+        if action == "modify" {
+            let clean = run_restore_with_force(
+                &RestoreOptions {
+                    repo_root: p.repo.clone(),
+                    shadow_dir: p.shadow.clone(),
+                    apply: false,
+                },
+                false,
+            )
+            .expect("the copied baseline must be a valid, unmodified shadow");
+            assert!(clean.operations.is_empty() && clean.conflicts.is_empty());
+        }
         let dep = p.path("model/quote.go");
         let bytes = fs::read(&dep).unwrap();
         write_text(&p.shadow, "cmd/main.go", "package main\nfunc main() {}\n");
@@ -451,6 +472,7 @@ fn skeleton_conflict_is_unconditional_and_precedes_every_write() {
         }
         p.guard(false, false);
         p.guard(true, true);
+        fs::rename(&p.shadow, p._base.path().join(action)).unwrap();
     }
 }
 

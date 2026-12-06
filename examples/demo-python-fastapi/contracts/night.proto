@@ -1,0 +1,8 @@
+syntax = "proto3";
+package demo.mooring;
+
+import "booking.proto";
+
+service MooringService {
+  rpc Remaining(MooringBooking) returns (MooringBooking);
+}

@@ -1344,6 +1344,14 @@ fn astra_s6_init_handles_gitignore_negation_tracked_cosveil_and_symlink_dir() {
 
 #[test]
 fn astra_s7_audit_detects_deleted_git_history_secret_and_non_baseline_author() {
+    // History contents and repository identity have disjoint temporary checkouts.
+    std::thread::scope(|s| {
+        s.spawn(check_deleted_history_blobs);
+        check_shadow_git_identity();
+    });
+}
+
+fn check_deleted_history_blobs() {
     // Case A: Credential committed to shadow git history and later deleted so working tree is clean.
     {
         let dir = TempDir::new().unwrap();
@@ -1417,6 +1425,9 @@ fn astra_s7_audit_detects_deleted_git_history_secret_and_non_baseline_author() {
                 && f.message.contains("connection_secret")));
     }
 
+}
+
+fn check_shadow_git_identity() {
     // Case B: Non-baseline commit author in shadow `.git` history MUST be caught!
     {
         let dir = TempDir::new().unwrap();

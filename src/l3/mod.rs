@@ -4,6 +4,18 @@
 //! the bijections, not this snapshot of what is currently safe, go into the vault.
 mod go;
 mod java;
+mod proto;
+mod python;
+
+pub(crate) fn python_plan(
+    files: &[(PathBuf, String)],
+    cfg: &Config,
+    vault: &mut Vault,
+    l3: bool,
+) -> Result<Plans> {
+    let contracts = proto::Contracts::new(files, cfg, vault)?;
+    python::plan(files, cfg, vault, l3, &contracts)
+}
 
 use crate::config::Config;
 use crate::types::{CosveilError, LanguageKind, Result, Span};
@@ -135,6 +147,8 @@ struct Catalog {
     types: BTreeSet<String>,
     packages: BTreeMap<String, String>,
     protected_packages: BTreeSet<String>,
+    schema_methods: BTreeSet<String>,
+    schema_accessors: BTreeMap<String, String>,
     members: BTreeMap<String, Option<String>>,
     parents: BTreeMap<String, BTreeSet<String>>,
     external_parents: BTreeSet<String>,
@@ -192,6 +206,22 @@ impl Catalog {
                 owners.extend(parents.iter().cloned());
             }
         }
+    }
+    fn overrides_schema_method(&self, owner: &str, name: &str) -> bool {
+        let mut pending = vec![owner];
+        let mut seen = BTreeSet::new();
+        while let Some(ty) = pending.pop() {
+            if !seen.insert(ty) {
+                continue;
+            }
+            if self.schema_methods.contains(&qualified(ty, name)) {
+                return true;
+            }
+            if let Some(parents) = self.parents.get(ty) {
+                pending.extend(parents.iter().map(String::as_str));
+            }
+        }
+        false
     }
     fn has_member(&self, owner: &str, name: &str) -> bool {
         let mut todo = vec![owner];
@@ -347,6 +377,8 @@ pub(crate) fn build(files: &[(PathBuf, String)], cfg: &Config, vault: &mut Vault
             }
         }
     }
+    let schemas = proto::Contracts::new(files, cfg, vault)?;
+    schemas.catalog(&mut j, &mut g, vault)?;
     for u in &java_units {
         java::declarations(u, &mut j, cfg);
     }
@@ -356,9 +388,10 @@ pub(crate) fn build(files: &[(PathBuf, String)], cfg: &Config, vault: &mut Vault
         go::declarations(u, &mut g, vault);
     }
     // Every use gets a vote before any name is allocated, regardless of file order.
-    for u in &java_units {
-        java::uses(u, &mut j, cfg, vault);
-    }
+    let mut schema_uses: BTreeMap<_, _> = java_units
+        .iter()
+        .map(|u| (u.path, java::uses(u, &mut j, cfg, vault)))
+        .collect();
     for (prop, accessors) in &j.beans {
         if j.keep.contains(prop) || accessors.iter().any(|s| j.keep.contains(s)) {
             j.keep.insert(prop.clone());
@@ -421,6 +454,9 @@ pub(crate) fn build(files: &[(PathBuf, String)], cfg: &Config, vault: &mut Vault
             });
             if java {
                 java::qualifiers(u, db, &mut p, cfg, vault);
+                if let Some(owned) = schema_uses.remove(u.path) {
+                    p.tokens.extend(owned);
+                }
             }
             plans.insert(u.path.to_owned(), p);
         }
@@ -443,5 +479,6 @@ pub(crate) fn build(files: &[(PathBuf, String)], cfg: &Config, vault: &mut Vault
         }
         plans.insert(path.clone(), p);
     }
+    plans.extend(python::plan(files, cfg, vault, true, &schemas)?);
     Ok(plans)
 }

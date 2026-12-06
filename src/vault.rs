@@ -15,8 +15,10 @@
 //!    never copied into any shadow workspace.
 
 mod envelope;
+mod external;
 mod storage;
-pub(crate) use storage::{change_lock, status as storage_status, DEFAULT_ENV};
+pub(crate) use external::{OPEN_ENV, SEAL_ENV};
+pub(crate) use storage::{change_lock, status as storage_status, LockAction, DEFAULT_ENV};
 
 use crate::config::{is_valid_stem_identifier, vault_path};
 use crate::types::{CosveilError, L1Category, LanguageKind, Result, StemEntry};
@@ -214,6 +216,8 @@ pub(crate) struct EmittedAliases {
     pub(crate) shadow: String,
     java: BTreeSet<String>,
     go: BTreeSet<String>,
+    #[serde(default)]
+    python: BTreeSet<String>,
 }
 
 impl EmittedAliases {
@@ -221,6 +225,7 @@ impl EmittedAliases {
         let set = match kind {
             LanguageKind::Java | LanguageKind::Xml => &mut self.java,
             LanguageKind::Go => &mut self.go,
+            LanguageKind::Python => &mut self.python,
             _ => return,
         };
         set.extend(l3_occurrences(text).map(|m| m.as_str().to_owned()));
@@ -230,8 +235,9 @@ impl EmittedAliases {
         match kind {
             LanguageKind::Java => self.java.contains(fake),
             LanguageKind::Go => self.go.contains(fake),
+            LanguageKind::Python => self.python.contains(fake),
             LanguageKind::Sql => false, // SQL columns use stems, not Java/Go members.
-            _ => self.java.contains(fake) || self.go.contains(fake),
+            _ => self.java.contains(fake) || self.go.contains(fake) || self.python.contains(fake),
         }
     }
 }
@@ -315,6 +321,9 @@ pub struct Vault {
     /// a Go function may share an original spelling; their reverse tokens never do.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub l3_definitions: BTreeMap<String, BijectiveMap>,
+    /// Protoc erases case boundaries: mapped label -> mapped enum name -> original label.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) java_case_labels: BTreeMap<String, BTreeMap<String, String>>,
     /// Only the most recently emitted L3 spellings are valid forward prompt aliases.
     /// Historical bijections above remain available for reverse translation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -368,6 +377,7 @@ impl Vault {
             reserved_l1_values: BTreeSet::new(),
             l3_symbols: BijectiveMap::new(),
             l3_definitions: BTreeMap::new(),
+            java_case_labels: BTreeMap::new(),
             prompt_l3: None,
             paths: BijectiveMap::new(),
             packages: BijectiveMap::new(),
@@ -422,14 +432,18 @@ impl Vault {
         storage::save_then(self, path, false, || Ok(()))
     }
 
-    /// Keep the previous envelope available for exact rollback until the
-    /// corresponding shadow-state transaction has also been published.
-    pub(crate) fn save_with_state<T>(
+    /// Keep the previous bytes until the caller's corresponding output is published.
+    pub(crate) fn save_and_publish<T>(
         &self,
         repo: &Path,
+        require_existing: bool,
         publish: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        storage::save_then(self, &vault_path(repo), true, publish)
+        storage::save_then(self, &vault_path(repo), require_existing, publish)
+    }
+
+    pub(crate) fn check_write_provider(&self) -> Result<()> {
+        self.storage.check_write_provider()
     }
 
     /// Verify all structural and bijectivity invariants of the vault.
@@ -449,6 +463,16 @@ impl Vault {
         self.l1_tokens.verify_bijective("l1_tokens")?;
         self.stems.verify_bijective("stems")?;
         self.l3_symbols.verify_bijective("l3_symbols")?;
+        let label = |s: &str| {
+            !s.is_empty() && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        };
+        for (mapped, enums) in &self.java_case_labels {
+            if !label(mapped) || enums.is_empty() || enums.iter().any(|(en, orig)| {
+                !en.ends_with("Case") || !en.bytes().all(|b| b.is_ascii_alphanumeric()) || !label(orig)
+            }) {
+                return Err(CosveilError::Vault("invalid generated Java case label".into()));
+            }
+        }
         for (prefix, names) in &self.l3_definitions {
             names.verify_bijective("l3_definitions")?;
             if !DEFINITION_PREFIXES.contains(&prefix.as_str())

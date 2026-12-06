@@ -485,7 +485,9 @@ pub(crate) fn audit_inspection(
         None => Config::default(),
     };
 
-    let mut vault_known_fakes: BTreeSet<String> = BTreeSet::new();
+    let mut vocab = AuditVocabulary::default();
+    vocab.originals.extend(config.force_anonymize_stems.iter().cloned());
+    vocab.originals.extend(config.stem_glossary.keys().cloned());
     // An explicit vault is a caller-selected path, including every ancestor as
     // supplied. A handoff's implicit vault is relative to its verified original
     // checkout; do not require access to directories above that checkout.
@@ -504,11 +506,15 @@ pub(crate) fn audit_inspection(
             .internal_go_modules
             .extend(vault.go_internal_prefixes.iter().cloned());
         for entry in vault.stem_entries.values() {
-            vault_known_fakes.insert(entry.fake.to_ascii_lowercase());
-            vault_known_fakes.insert(entry.fake_plural.to_ascii_lowercase());
+            if !vault.forward_protected.contains(&entry.original) {
+                vocab.originals.insert(entry.original.clone());
+                vocab.originals.extend(entry.original_plural.iter().cloned());
+            }
+            vocab.aliases.insert(entry.fake.to_ascii_lowercase());
+            vocab.aliases.insert(entry.fake_plural.to_ascii_lowercase());
         }
         for fake in vault.l3_symbols.reverse.keys() {
-            vault_known_fakes.insert(fake.to_ascii_lowercase());
+            vocab.aliases.insert(fake.to_ascii_lowercase());
         }
     }
 
@@ -547,6 +553,9 @@ pub(crate) fn audit_inspection(
                     manifest_walk.skip_current_dir();
                 }
                 continue;
+            }
+            if meta.is_file() && LanguageKind::from_path(path) == LanguageKind::Proto {
+                config.audit.allowed_unknown_words.extend(lang::proto::GENERATOR_WORDS.iter().map(|w| w.to_string()));
             }
             if meta.is_file() && name.eq_ignore_ascii_case("go.mod") {
                 let bytes = fs::read(path).map_err(|e| CosveilError::io(path, e))?;
@@ -793,8 +802,11 @@ pub(crate) fn audit_inspection(
             }
         };
 
-        if infer_manifest_dependencies && matches!(file_name_lower.as_str(),"pom.xml" | "go.mod") {
-            manifest_inputs.push((rel_path.to_path_buf(),content.clone()));
+        if infer_manifest_dependencies
+            && (matches!(file_name_lower.as_str(), "pom.xml" | "go.mod")
+                || lang::python::manifest::filename(&rel_path))
+        {
+            manifest_inputs.push((rel_path.to_path_buf(), content.clone()));
         }
         files_scanned += 1;
 
@@ -804,7 +816,7 @@ pub(crate) fn audit_inspection(
             by_ext,
             &content,
             &config,
-            &vault_known_fakes,
+            &vocab,
             extra.show_snippets,
             &mut findings,
             &mut unknown_hits,
@@ -818,7 +830,7 @@ pub(crate) fn audit_inspection(
         audit_shadow_git_history(
             &opts.shadow_dir,
             &config,
-            &vault_known_fakes,
+            &vocab,
             extra.show_snippets,
             &approved_exts,
             &mut findings,
@@ -869,6 +881,12 @@ pub(crate) fn audit_inspection(
     }, coverage))
 }
 
+#[derive(Default)]
+struct AuditVocabulary {
+    aliases: BTreeSet<String>,
+    originals: BTreeSet<String>,
+}
+
 /// S7: Inspect shadow `.git` history using strictly isolated git commands (S9):
 /// - Verifies every commit's author and committer identity is strictly
 ///   `CoSVeil Baseline <baseline@example.invalid>`.
@@ -878,7 +896,7 @@ pub(crate) fn audit_inspection(
 fn audit_shadow_git_history(
     shadow_dir: &Path,
     config: &Config,
-    vault_known_fakes: &BTreeSet<String>,
+    vocab: &AuditVocabulary,
     show_snippets: bool,
     approved_exts: &BTreeSet<String>,
     findings: &mut Vec<AuditFinding>,
@@ -1041,7 +1059,7 @@ fn audit_shadow_git_history(
                 "commit-message",
                 text,
                 config,
-                vault_known_fakes,
+                vocab,
                 show_snippets,
                 findings,
                 coverage,
@@ -1096,7 +1114,7 @@ fn audit_shadow_git_history(
                         &path,
                         &text,
                         config,
-                        vault_known_fakes,
+                        vocab,
                         show_snippets,
                         findings,
                         coverage,
@@ -1124,7 +1142,7 @@ fn scan_history_text(
     path: &str,
     text: &str,
     config: &Config,
-    known: &BTreeSet<String>,
+    known: &AuditVocabulary,
     snippets: bool,
     findings: &mut Vec<AuditFinding>,
     coverage: &mut Coverage,
@@ -1160,7 +1178,7 @@ fn scan_file_content(
     kind: LanguageKind,
     content: &str,
     config: &Config,
-    vault_known_fakes: &BTreeSet<String>,
+    vocab: &AuditVocabulary,
     show_snippets: bool,
     findings: &mut Vec<AuditFinding>,
     unknown_hits: &mut BTreeMap<String, UnknownVocabHit>,
@@ -1180,8 +1198,54 @@ fn scan_file_content(
 
     // Collect multi-line string literal byte spans (Go raw backtick strings & Java text blocks)
     // via the language analyzer so secrets inside multi-line raw strings are scanned per line.
+    let mut python_data = None;
+    let mut proto_syntax = Vec::new();
+    let mut namespaces = Vec::new();
     let multiline_string_spans: Vec<(usize, usize)> = if kind.is_source_code() {
         let analysis = lang::analyze_file(content, rel_path, config);
+        if matches!(kind, LanguageKind::Proto | LanguageKind::Java) {
+            namespaces = lang::namespace_spans(content, &analysis);
+        }
+        if kind == LanguageKind::Proto {
+            proto_syntax.extend(analysis.tokens.iter().filter(|t| t.protected).map(|t| t.span));
+        }
+        if kind == LanguageKind::Python {
+            if analysis.python_syntax_valid {
+                // Keep byte/line coordinates and all names/data, but don't interpret
+                // "secret: Annotated[...]" as a credential or "pkg.internal" as a host.
+                // Non-ASCII characters anywhere still go through the same audit.
+                let mut view: Vec<u8> = content
+                    .bytes()
+                    .map(|b| {
+                        if !b.is_ascii() || matches!(b, b'\r' | b'\n') {
+                            b
+                        } else {
+                            b' '
+                        }
+                    })
+                    .collect();
+                let keep = analysis
+                    .comments
+                    .iter()
+                    .map(|s| s.span)
+                    .chain(analysis.python_literal_parts.iter().map(|s| s.0))
+                    .chain(analysis.tokens.iter().map(|s| s.span));
+                for s in keep {
+                    view[s.start..s.end].copy_from_slice(&content.as_bytes()[s.start..s.end]);
+                }
+                python_data = Some(String::from_utf8(view).expect("complete UTF-8 syntax spans"));
+            }
+            for s in &analysis.protected_identifiers {
+                register_known_ident(&mut file_known_words, s);
+            }
+            for t in analysis
+                .tokens
+                .iter()
+                .filter(|t| t.protected && t.kind == crate::types::SymbolKind::IdentifierRef)
+            {
+                register_known_ident(&mut file_known_words, &t.text);
+            }
+        }
         analysis
             .strings
             .into_iter()
@@ -1241,11 +1305,13 @@ fn scan_file_content(
         scan_line_sensitive(
             rel_posix,
             line_no,
-            line,
+            python_data
+                .as_ref()
+                .map_or(line, |s| &s[line_start..line_start + line.len()]),
             kind,
-            in_multiline_string,
+            in_multiline_string || python_data.is_some(),
+            (line_start, &namespaces),
             config,
-            vault_known_fakes,
             show_snippets,
             &mut suppressed_spans,
             &mut line_flagged_secrets,
@@ -1373,6 +1439,11 @@ fn scan_file_content(
             }
         }
 
+        // Exclude grammar/external import spans only from vocabulary counting. The
+        // credential, infrastructure and non-ASCII detectors above still see all bytes.
+        for sp in proto_syntax.iter().filter(|s| s.start < line_end && s.end > line_start) {
+            suppressed_spans.push((sp.start.saturating_sub(line_start), (sp.end-line_start).min(line.len())));
+        }
         let cleaned = mask_spans_with_spaces(line, &suppressed_spans);
         let cleaned = RE_COSVEIL_PLACEHOLDER_INLINE.replace_all(&cleaned, " ");
         let cleaned = RE_SAFE_URL_HOST.replace_all(&cleaned, " ");
@@ -1387,7 +1458,11 @@ fn scan_file_content(
                 if !is_candidate_unknown_vocab_segment(&seg) {
                     continue;
                 }
-                if is_known_audit_word(&seg, config, vault_known_fakes, &file_known_words) {
+                // A private binding is affirmative evidence even if its stem is ordinary English.
+                // Syntax/foreign imports and sensitive lines were excluded above.
+                let recorded = kind == LanguageKind::Proto && (vocab.originals.contains(&seg)
+                    || vocab.originals.contains(&stemmer::singularize(&seg).0));
+                if !recorded && is_known_audit_word(&seg, config, &vocab.aliases, &file_known_words) {
                     continue;
                 }
                 let entry = unknown_hits.entry(seg).or_insert_with(|| UnknownVocabHit {
@@ -1411,8 +1486,8 @@ fn scan_line_sensitive(
     line: &str,
     kind: LanguageKind,
     in_multiline_string: bool,
+    namespaces: (usize, &[crate::types::Span]),
     config: &Config,
-    _vault_known_fakes: &BTreeSet<String>,
     show_snippets: bool,
     suppressed_spans: &mut Vec<(usize, usize)>,
     line_flagged_secrets: &mut BTreeSet<String>,
@@ -1672,7 +1747,7 @@ fn scan_line_sensitive(
 
     for m in RE_INTERNAL_DOMAIN.find_iter(line) {
         let domain = m.as_str();
-        if is_safe_domain(domain) {
+        if is_safe_domain(domain) || namespaces.1.iter().any(|s| s.start <= namespaces.0 + m.start() && namespaces.0 + m.end() <= s.end) {
             continue;
         }
         let after = &line[m.end()..];

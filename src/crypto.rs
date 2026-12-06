@@ -1,107 +1,35 @@
-//! The vault's private crypto boundary. IETF ChaCha20-Poly1305 (RFC 8439),
-//! PBKDF2-HMAC-SHA256 (RFC 8018), and OS entropy. No configurable cipher
-//! modes, nonce truncation, unauthenticated decrypt API, or RNG fallback.
-
+//! Private v1 vault primitives. The on-disk algorithm, work factor and AAD
+//! are fixed; no unauthenticated decrypt API or entropy fallback.
 use crate::types::{CosveilError, Result};
-use hmac::{Hmac, Mac};
+use chacha20poly1305::{AeadInPlace, ChaCha20Poly1305, KeyInit};
 use sha2::Sha256;
 use std::io;
-use std::sync::atomic::{compiler_fence, Ordering};
+use zeroize::Zeroize;
 
 pub(crate) const ITERATIONS: u32 = 200_000;
 
-fn wipe<T: Copy + Default>(words: &mut [T]) {
-    for word in words {
-        // SAFETY: each pointer denotes one exclusively borrowed scalar.
-        unsafe { std::ptr::write_volatile(word, T::default()) };
-    }
-    compiler_fence(Ordering::SeqCst);
-}
+/// No Debug/Display/Clone. This wipes the owned buffer, not its source,
+/// registers, the environment, parsed Vault mappings or a provider's memory.
+pub(crate) struct Secret<T: Zeroize>(pub(crate) T);
 
-/// Owned secret byte buffers have no Debug/Display/Clone. Wipe even on errors.
-/// This cannot erase the caller's environment, an OS swap file, or registers.
-pub(crate) struct Secret<T: AsMut<[u8]>>(pub(crate) T);
-
-impl<T: AsMut<[u8]>> Drop for Secret<T> {
+impl<T: Zeroize> Drop for Secret<T> {
     fn drop(&mut self) {
-        wipe(self.0.as_mut());
+        self.0.zeroize();
     }
 }
 
-#[cfg(windows)]
 pub(crate) fn random(bytes: &mut [u8]) -> io::Result<()> {
-    #[link(name = "bcrypt")]
-    extern "system" {
-        fn BCryptGenRandom(
-            algorithm: *mut std::ffi::c_void,
-            out: *mut u8,
-            len: u32,
-            flags: u32,
-        ) -> i32;
-    }
-    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
-    for chunk in bytes.chunks_mut(u32::MAX as usize) {
-        // SAFETY: the system-preferred RNG takes a null algorithm handle and
-        // writes at most len bytes to this live, exclusively borrowed slice.
-        let status = unsafe {
-            BCryptGenRandom(
-                std::ptr::null_mut(),
-                chunk.as_mut_ptr(),
-                chunk.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        if status < 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("BCryptGenRandom failed (NTSTATUS {:#x})", status),
-            ));
-        }
-    }
-    Ok(())
+    getrandom::getrandom(bytes).map_err(|e| match e.raw_os_error() {
+        Some(code) => io::Error::from_raw_os_error(code),
+        None => io::Error::new(io::ErrorKind::Other, e.to_string()),
+    })
 }
 
-#[cfg(unix)]
-pub(crate) fn random(bytes: &mut [u8]) -> io::Result<()> {
-    use std::io::Read;
-    loop {
-        match std::fs::File::open("/dev/urandom") {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            // read_exact retries interrupted and short reads and rejects EOF.
-            file => return file?.read_exact(bytes),
-        }
-    }
-}
-
-#[cfg(not(any(windows, unix)))]
-pub(crate) fn random(_: &mut [u8]) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "no OS randomness provider on this platform",
-    ))
-}
-
-/// T_i = U_1 xor ... xor U_c. The block number is big-endian (unlike
-/// ChaCha's counters). Clone the pre-keyed HMAC state, not the passphrase.
 fn pbkdf2(passphrase: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) -> Result<()> {
     if iterations == 0 || out.is_empty() || (out.len() - 1) / 32 >= u32::MAX as usize {
         return Err(CosveilError::Vault("invalid PBKDF2 parameters".into()));
     }
-    let mac = Hmac::<Sha256>::new_from_slice(passphrase).expect("HMAC permits any key length");
-    for (i, dst) in out.chunks_mut(32).enumerate() {
-        let first = mac
-            .clone()
-            .chain_update(salt)
-            .chain_update(((i + 1) as u32).to_be_bytes());
-        let mut u = Secret(first.finalize().into_bytes());
-        dst.copy_from_slice(&u.0[..dst.len()]);
-        for _ in 1..iterations {
-            u.0 = mac.clone().chain_update(&u.0).finalize().into_bytes();
-            for (d, b) in dst.iter_mut().zip(u.0.iter()) {
-                *d ^= *b;
-            }
-        }
-    }
+    pbkdf2::pbkdf2_hmac::<Sha256>(passphrase, salt, iterations, out);
     Ok(())
 }
 
@@ -109,195 +37,15 @@ pub(crate) fn derive_key(passphrase: &[u8], salt: &[u8; 16], key: &mut [u8; 32])
     pbkdf2(passphrase, salt, ITERATIONS, key)
 }
 
-fn quarter(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
-    s[a] = s[a].wrapping_add(s[b]);
-    s[d] = (s[d] ^ s[a]).rotate_left(16);
-    s[c] = s[c].wrapping_add(s[d]);
-    s[b] = (s[b] ^ s[c]).rotate_left(12);
-    s[a] = s[a].wrapping_add(s[b]);
-    s[d] = (s[d] ^ s[a]).rotate_left(8);
-    s[c] = s[c].wrapping_add(s[d]);
-    s[b] = (s[b] ^ s[c]).rotate_left(7);
-}
-
-fn chacha_block(key: &[u8; 32], nonce: &[u8; 12], counter: u32, out: &mut [u8; 64]) {
-    let mut input = [0u32; 16];
-    input[..4].copy_from_slice(&[0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]);
-    for (word, bytes) in input[4..12].iter_mut().zip(key.chunks_exact(4)) {
-        *word = u32::from_le_bytes(bytes.try_into().unwrap());
-    }
-    input[12] = counter;
-    for (word, bytes) in input[13..].iter_mut().zip(nonce.chunks_exact(4)) {
-        *word = u32::from_le_bytes(bytes.try_into().unwrap());
-    }
-    let mut s = input;
-    for _ in 0..10 {
-        quarter(&mut s, 0, 4, 8, 12);
-        quarter(&mut s, 1, 5, 9, 13);
-        quarter(&mut s, 2, 6, 10, 14);
-        quarter(&mut s, 3, 7, 11, 15);
-        quarter(&mut s, 0, 5, 10, 15);
-        quarter(&mut s, 1, 6, 11, 12);
-        quarter(&mut s, 2, 7, 8, 13);
-        quarter(&mut s, 3, 4, 9, 14);
-    }
-    for (i, bytes) in out.chunks_exact_mut(4).enumerate() {
-        bytes.copy_from_slice(&s[i].wrapping_add(input[i]).to_le_bytes());
-    }
-    wipe(&mut s);
-    wipe(&mut input);
-}
-
-fn xor_stream(key: &[u8; 32], nonce: &[u8; 12], data: &mut [u8]) -> Result<()> {
-    // Counter zero is reserved for the one-time authenticator key.
-    if data.len() as u64 > u64::from(u32::MAX) * 64 {
+fn check_length(len: u64) -> Result<()> {
+    // Block zero derives the MAC key. The pinned stream backend also needs
+    // the next counter to remain representable after the last data block.
+    if len > u64::from(u32::MAX - 1) * 64 {
         return Err(CosveilError::Vault(
             "vault exceeds the ChaCha20 block counter limit".into(),
         ));
     }
-    let mut block = Secret([0u8; 64]);
-    for (i, chunk) in data.chunks_mut(64).enumerate() {
-        chacha_block(key, nonce, i as u32 + 1, &mut block.0);
-        for (b, k) in chunk.iter_mut().zip(block.0.iter()) {
-            *b ^= *k;
-        }
-    }
     Ok(())
-}
-
-const MASK: u64 = (1 << 26) - 1;
-
-fn limbs(n: u128) -> [u64; 5] {
-    let mut v = [0; 5];
-    for (i, x) in v.iter_mut().enumerate() {
-        *x = (n >> (26 * i)) as u64 & MASK;
-    }
-    v
-}
-
-/// Base 2^26: B^5 = 2^130 = 5 mod p. Multiplication, carry propagation and
-/// conditional reduction have a fixed schedule. No secret indexes or division.
-struct Poly1305 {
-    r: [u64; 5],
-    h: [u64; 5],
-    pad: u128,
-}
-
-impl Poly1305 {
-    fn new(key: &[u8; 32]) -> Self {
-        let r = u128::from_le_bytes(key[..16].try_into().unwrap())
-            & 0x0fff_fffc_0fff_fffc_0fff_fffc_0fff_ffff;
-        Self {
-            r: limbs(r),
-            h: [0; 5],
-            pad: u128::from_le_bytes(key[16..].try_into().unwrap()),
-        }
-    }
-
-    fn block(&mut self, bytes: &[u8; 16], high_bit: u64) {
-        let mut m = limbs(u128::from_le_bytes(*bytes));
-        m[4] += high_bit; // the appended 1 at bit 128 for a full 16-byte block
-        for (h, n) in self.h.iter_mut().zip(&m) {
-            *h += *n;
-        }
-        // h_i < 2^28 after adding the block; r_j < 2^26. Even with
-        // all five products multiplied by 5, each sum stays below 2^59.
-        let mut d = [0u64; 5];
-        for i in 0..5 {
-            for j in 0..5 {
-                let k = i + j;
-                d[k % 5] += self.h[i] * self.r[j] * if k >= 5 { 5 } else { 1 };
-            }
-        }
-        for i in 0..4 {
-            d[i + 1] += d[i] >> 26;
-            self.h[i] = d[i] & MASK;
-        }
-        self.h[4] = d[4] & MASK;
-        self.h[0] += 5 * (d[4] >> 26);
-        self.h[1] += self.h[0] >> 26;
-        self.h[0] &= MASK;
-        wipe(&mut d);
-    }
-
-    /// RFC 8439 pads each AEAD field to a whole block. For a standalone
-    /// Poly1305 short block, the 1 instead follows the last actual byte.
-    fn field(&mut self, bytes: &[u8], pad16: bool) {
-        let mut chunks = bytes.chunks_exact(16);
-        for full in &mut chunks {
-            self.block(full.try_into().unwrap(), 1 << 24);
-        }
-        let tail = chunks.remainder();
-        if !tail.is_empty() {
-            let mut last = [0u8; 16];
-            last[..tail.len()].copy_from_slice(tail);
-            if !pad16 {
-                last[tail.len()] = 1;
-            }
-            self.block(&last, if pad16 { 1 << 24 } else { 0 });
-        }
-    }
-
-    fn finish(mut self) -> [u8; 16] {
-        let h = &mut self.h;
-        for i in 1..4 {
-            h[i + 1] += h[i] >> 26;
-            h[i] &= MASK;
-        }
-        h[0] += 5 * (h[4] >> 26);
-        h[4] &= MASK;
-        h[1] += h[0] >> 26;
-        h[0] &= MASK;
-
-        // h >= p iff adding 5 carries out of bit 129. Select h-p without
-        // branching, then retain just the low 128 bits for addition of s.
-        let mut reduced = [0u64; 5];
-        let mut carry = 5;
-        for i in 0..5 {
-            let sum = h[i] + carry;
-            reduced[i] = sum & MASK;
-            carry = sum >> 26;
-        }
-        let select = 0u64.wrapping_sub(carry);
-        let mut low = 0u128;
-        for i in 0..5 {
-            let v = (h[i] & !select) | (reduced[i] & select);
-            low |= u128::from(v) << (26 * i);
-        }
-        wipe(&mut reduced);
-        low.wrapping_add(self.pad).to_le_bytes()
-    }
-}
-
-impl Drop for Poly1305 {
-    fn drop(&mut self) {
-        wipe(&mut self.r);
-        wipe(&mut self.h);
-        wipe(std::slice::from_mut(&mut self.pad));
-    }
-}
-
-fn aead_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
-    let mut first = Secret([0u8; 64]);
-    chacha_block(key, nonce, 0, &mut first.0);
-    let mut mac = Poly1305::new(first.0[..32].try_into().unwrap());
-    mac.field(aad, true);
-    mac.field(ciphertext, true);
-    let mut lengths = [0; 16];
-    lengths[..8].copy_from_slice(&(aad.len() as u64).to_le_bytes());
-    lengths[8..].copy_from_slice(&(ciphertext.len() as u64).to_le_bytes());
-    mac.block(&lengths, 1 << 24);
-    mac.finish()
-}
-
-fn tags_equal(a: &[u8; 16], b: &[u8; 16]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..16 {
-        // SAFETY: diff is initialized and live. The volatile accumulator
-        // forces all 16 steps even in an optimized build (no early memcmp).
-        diff = unsafe { std::ptr::read_volatile(&diff) } | (a[i] ^ b[i]);
-    }
-    diff == 0
 }
 
 pub(crate) fn seal(
@@ -306,11 +54,15 @@ pub(crate) fn seal(
     aad: &[u8],
     data: &mut [u8],
 ) -> Result<[u8; 16]> {
-    xor_stream(key, nonce, data)?;
-    Ok(aead_tag(key, nonce, aad, data))
+    check_length(data.len() as u64)?;
+    ChaCha20Poly1305::new(key.into())
+        .encrypt_in_place_detached(nonce.into(), aad, data)
+        .map(Into::into)
+        .map_err(|_| CosveilError::Vault("vault encryption failed".into()))
 }
 
-/// Authentication failure leaves the ciphertext buffer unchanged.
+/// In 0.10.1 the detached decrypt verifies the MAC before applying the
+/// keystream. A rejected tag must leave every byte of ciphertext untouched.
 pub(crate) fn open(
     key: &[u8; 32],
     nonce: &[u8; 12],
@@ -318,12 +70,14 @@ pub(crate) fn open(
     data: &mut [u8],
     tag: &[u8; 16],
 ) -> Result<()> {
-    if !tags_equal(&aead_tag(key, nonce, aad, data), tag) {
-        return Err(CosveilError::Vault(
-            "authentication failed: incorrect passphrase or modified vault".into(),
-        ));
-    }
-    xor_stream(key, nonce, data)
+    check_length(data.len() as u64)?;
+    ChaCha20Poly1305::new(key.into())
+        .decrypt_in_place_detached(nonce.into(), aad, data, tag.into())
+        .map_err(|_| {
+            CosveilError::Vault(
+                "authentication failed: incorrect passphrase or modified vault".into(),
+            )
+        })
 }
 
 #[cfg(test)]
@@ -341,15 +95,24 @@ mod tests {
     #[test]
     fn secret_drop_wipes_the_borrowed_backing_bytes() {
         let mut backing = [0xa5; 32];
-        drop(Secret(&mut backing[..]));
+        drop(Secret(backing.iter_mut()));
         assert_eq!(backing, [0; 32]);
+    }
+
+    #[test]
+    fn counter_limit_is_checked_without_allocating_a_giant_vault() {
+        let backend_limit = u64::from(u32::MAX - 1) * 64;
+        assert!(check_length(backend_limit).is_ok());
+        assert!(check_length(backend_limit + 1).is_err());
+        assert!(check_length(u64::MAX).is_err());
     }
 
     #[test]
     fn rfc8439_2_3_2_chacha20_block() {
         let key = bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
         let mut out = [0u8; 64];
-        chacha_block(&key, &bytes("000000090000004a00000000"), 1, &mut out);
+        // AEAD encrypts at counter 1; sealing zeros yields this keystream block.
+        seal(&key, &bytes("000000090000004a00000000"), &[], &mut out).unwrap();
         assert_eq!(
             out,
             bytes(concat!(
@@ -362,9 +125,9 @@ mod tests {
     }
 
     fn poly(key: [u8; 32], data: &[u8]) -> [u8; 16] {
-        let mut mac = Poly1305::new(&key);
-        mac.field(data, false);
-        mac.finish()
+        poly1305::Poly1305::new((&key).into())
+            .compute_unpadded(data)
+            .into()
     }
 
     #[test]

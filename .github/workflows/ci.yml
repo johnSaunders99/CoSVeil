@@ -39,9 +39,9 @@ jobs:
           git config --global user.name "CoSVeil CI"
           git config --global user.email "ci@cosveil.local"
 
-      - name: Check declared MSRVs across the full lockfile
+      - name: Verify manifest and upstream MSRVs and probe undocumented locked libraries
         if: runner.os == 'Linux'
-        run: python3 .github/check_lock_msrv.py
+        run: python3 .github/check_lock_msrv.py --probe
 
       - name: Check all targets on MSRV 1.64.0 (locked)
         run: cargo check --locked --all-targets

@@ -1,10 +1,10 @@
-# CoSVeil 1.3 (CodeSyncVeil)
+# CoSVeil 2.0 (CodeSyncVeil)
 
 > **100% 离线、双向可逆的企业代码库脱敏与 AI 变更精准回填工具（Rust 单二进制 CLI）。**
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [可运行示例](examples/README.md) | [安全边界](SECURITY.md) | [参与贡献](CONTRIBUTING.md)
 
-**CoSVeil（`cosveil`）** 让代码和提问使用同一套脱敏名称。原始仓库保管可逆映射，本地**影子工作区**保管 Git 基线，只有不含 Git 且通过审计的**交付副本**才考虑对外分享。把返回的改动放回影子工作区，即可用原名预览差异、确认后回填。支持 Java、Go 以及配套的清单、SQL 和配置文件，全程不连接模型。
+**CoSVeil（`cosveil`）** 让代码和提问使用同一套脱敏名称。原始仓库保管可逆映射，本地**影子工作区**保管 Git 基线，只有不含 Git 且通过审计的**交付副本**才考虑对外分享。把返回的改动放回影子工作区，即可用原名预览差异、确认后回填。支持 Java、Go、Python 和共享的 Protobuf 契约，以及配套的清单、SQL 和配置文件。网页对话返回的 unified diff 可以直接交给 `ingest` 预览，两边都不会改动，全程不连接模型。
 
 ---
 
@@ -23,13 +23,13 @@ CoSVeil 定位为企业研发流程中的 **本地隐私脱敏层 / 纵深防御
   - **已审计文本 vs. 原样保留的不可读二进制（Opaque Binary）：** UTF-8 与 UTF-16（LE/BE）文本及配置文件会被完整解码、脱敏并扫描审计；无法解码的二进制文件（如 `.png`、`.jar`、`.pdf`）在导出时原样保留但**不视为已安全审查**，`cosveil audit` 默认将其拦截为 `opaque_binary`（退出码 `2`），除非已排除或通过 `--allow-opaque-ext` 显式放行。
   - **对外交付的范围：** 影子工作区的 `.git/` 仅保存在本地，供回填时比对基线。审计会检查工作文件（包括被 Git 忽略的文件）、链接，以及引用和 reflog 可达的提交历史，但不能证明整个 `.git/`（例如配置、钩子和不可达对象）可安全分享。请使用 `cosveil handoff`，仅在实际待交付副本通过审计后发布不含 `.git/` 的目录；将返回的修改复制回本地影子工作区，再执行回填。
   - 在 `cosveil restore --apply` 回填后，请始终审阅 `--dry-run` 差异并在原始仓库执行完整的编译与自动化测试。
-- **100% 离线承诺：** 零外网请求、零遥测上报；`tree-sitter-java` / `tree-sitter-go` 语法解析器与离线词典全部内嵌于单个本地 Rust 可执行文件中；所有 `git` 子进程均在隔离环境运行（空模板目录、禁用钩子与 clean/smudge 过滤器），所有映射元数据仅保存在原始仓库本地的 `.cosveil/` 中。
+- **默认离线：** CoSVeil 本身不发起网络请求，也不上报遥测。语法解析器与词典内嵌在一个 Rust 可执行文件中；Git 使用空模板并禁用钩子与过滤器。映射状态保存在原始仓库的 `.cosveil/` 中。若显式选用外部加密程序，其联网权限和明文处理方式须由使用方另行控制。
 
 ---
 
 ## CoSVeil 与其他方案怎么选
 
-- **VS Code 沙箱扩展。** [Repo Cloak](https://github.com/shaznishiraz/repo-cloak-vs-code) 同样支持选择文件、在独立工作区脱敏并回写修改。想在编辑器里点选、拉取和推回文件，可以选它；需要在终端或脚本里处理 Java/Go 依赖骨架，并审计无 Git 的交付副本，则更适合 CoSVeil。
+- **VS Code 沙箱扩展。** [Repo Cloak](https://github.com/shaznishiraz/repo-cloak-vs-code) 同样支持选择文件、在独立工作区脱敏并回写修改。想在编辑器里点选、拉取和推回文件，可以选它；需要在终端或脚本里处理 Java、Go 或 Python 依赖骨架，并审计无 Git 的交付副本，则更适合 CoSVeil。
 - **面向代码片段的 LLM 隐私网关。** CoSVeil 让聊天和影子文件使用同一套名称：Java 类型、文件名和 MyBatis 引用可以一起改名；用 `cosveil prompt` 在本地转换提问与回答，返回的代码改动仍有原始基线可供回填。它不代理模型流量。
 - **单文件 Python AST 脚本。** 只想调整一个文件或一条命名规则时，小脚本更好改。改动跨越多个文件时，CoSVeil 额外维护私有逆向映射、记录基线并在回填前检查冲突。选择完整导出的算法，其逻辑在两种方案下都仍然可见。
 
@@ -48,6 +48,7 @@ flowchart LR
     Orig --> Init --> Export --> Shadow
     Shadow --> Audit
     Audit -->|"handoff：暂存、审计、发布无 Git 副本"| AI --> Restore --> Orig
+    AI -->|"网页回复：unified diff"| Ingest["cosveil ingest：验证补丁、预览、按需回填"] --> Orig
 ```
 
 ---
@@ -57,8 +58,8 @@ flowchart LR
 | 级别 | 脱敏范围 | 默认注释策略（`comment_policy = "auto"`） | 适用场景 |
 | :--- | :--- | :--- | :--- |
 | `l1` | 仅对敏感凭据与基础设施做确定性可逆遮蔽：密钥/密码/AWS/JWT/私钥（`COSVEIL_*_NNNNNN`）、内网 IP（映射为 RFC 5737 测试网段 `198.51.100.x` 等）、内网域名（`svc-*.example.test`）、邮箱（`user*@example.invalid`）与本地路径。 | `keep`（保留注释） | 已获企业授权的模型环境，仅需隔离密码、密钥与内网拓扑。 |
-| `l2` *（默认）* | 包含 `l1` + 严格 1 对 1 **双射词根同构映射**：跨代码、包路径、文件名、SQL、YAML、XML 与 `go.mod` 一致替换业务词根，完整保持大小写风格、缩写词边界、单复数形态、Go 导出可见性与 Java 类文件名同步。 | `redact_non_ascii`（将含中文/非 ASCII 的注释替换为安全 ASCII 占位符） | 日常使用外部 AI 工具协助排查 Bug、重构与开发新功能。 |
-| `l3` | 包含 `l2`，再跨文件映射 Java/Go 类型、函数或方法、字段和 Go 包级变量或常量，并混淆局部符号、剥离注释。 | `strip`（清除注释） | 即使专有代码用普通英文命名，也能隐藏定义名称。 |
+| `l2` *（默认）* | 包含 `l1` + 严格 1 对 1 **双射词根同构映射**：跨代码、包路径、文件名、Protobuf、SQL、YAML、XML 与 `go.mod` 一致替换业务词根，完整保持大小写风格、缩写词边界、单复数形态、Go 导出可见性与 Java 类文件名同步。 | `redact_non_ascii`（将含中文/非 ASCII 的注释替换为安全 ASCII 占位符） | 日常使用外部 AI 工具协助排查 Bug、重构与开发新功能。 |
+| `l3` | 包含 `l2`，再跨文件映射 Java、Go 和 Python 的类型、函数或方法、字段和自有包或模块变量，并混淆局部符号、剥离注释。 | `strip`（清除注释） | 即使专有代码用普通英文命名，也能隐藏定义名称。 |
 
 L3 先索引原始仓库中符合导出规则的定义与引用，再改写各文件；即使只导出部分文件，映射仍使用仓库级索引。例如 Java 的 `SpreadQuote` 改为 `CvType123456` 后，文件名、构造函数、导入和 MyBatis 类型属性同步变更。Go 根据导出可见性使用大写或小写开头的 `CvType`、`CvFn`、`CvFld`、`CvVar`；符合条件的局部符号仍使用 `CvSym` / `cvSym`。回填也支持 AI 新建的源文件和文件名，包括 Java `META-INF/services/<接口全名>` 文件名中最后一个点号后的类型名。
 
@@ -66,7 +67,7 @@ L3 先索引原始仓库中符合导出规则的定义与引用，再改写各�
 
 ---
 
-## Java / Go 一等公民能力与回填保证
+## Java、Go 和 Python 的语言支持与回填保证
 
 - **Java（`.java`，基于 `tree-sitter-java` AST）：**
   - 五层强同步：目录与 `.java` 文件名、`package` 与内部 `import`、主 `public class`/`interface`/`enum`/`record` 与构造函数、MyBatis XML（`namespace`/`resultType`/`parameterType`）、Maven `pom.xml`（`groupId`/`artifactId`）。
@@ -74,6 +75,10 @@ L3 先索引原始仓库中符合导出规则的定义与引用，再改写各�
 - **Go（`.go`、`go.mod`，基于 `tree-sitter-go` AST）：**
   - **导出可见性不变量：** 导出标识符（大写开头，如 `PayrollLedger`）与非导出标识符（小写开头，如 `payrollCache`）在 L2/L3 导出与回填双向严格保持首字母大小写语义。
   - 同步小写 `package` 声明、结构体标签（`json:"..." db:"..."`）、反引号原生 SQL 字符串以及 `go.mod` 内部模块路径；自动保护 Go 标准库、常见公开第三方模块以及可执行 Go 编译器指令（`//go:build`、`// +build`、`//go:embed`、`//go:generate` 等在 L3 `strip` 下同样完整保留）。
+- **Protobuf（`.proto`）：** 包名、Java/Go 生成选项、本地导入路径和文件名与服务源码使用同一套词干。例如，`payroll.proto`、`payroll_pb2`、`PayrollEntry` 和 Java 的 `getPayrollCode()` 在 L2/L3 保持对应；L3 不另给生成接口分配不相干的符号。保留 `google/protobuf/`、`google/api/`、`validate/validate.proto` 导入。以契约为入口的切片会跟随本地导入，`--deps skeleton` 保留依赖的字段编号与 RPC 签名，去掉注释。若切片只选择客户端源码，请用第二个 `--only` 明确加入需要评审的契约。导出不需要安装 protoc 或先生成代码。
+
+- **Python（`.py`、`.pyi`）：** 绝对和相对导入与包路径同步；保留 `__init__.py`、`__main__.py`、私有名称的前导下划线以及双下划线协议。L3 识别自有类型、函数、字段和模块变量，也能同步 `patch("package.service.method")` 等静态引用；属性访问无法确认归属时不猜测。f-string 的文字和插值表达式分别处理。
+  - 从 `pyproject.toml`（含 Poetry）、`requirements*.txt`、`setup.cfg` 和 `setup.py` 的字面量元数据识别项目名和依赖。工具不导入项目、不执行安装脚本，也不安装包；动态构造的导入和属性名仍需检查。
 - **大小写、缩写词与单复数形态保真：**
   - 精准往返 `PascalCase`、`camelCase`、`snake_case`、`SCREAMING_SNAKE_CASE`、`kebab-case`，正确识别缩写边界（`PayrollID`、`HTTPPayrollClient`、`getPayrollURL`、`XMLPayrollParser`、`isPayrollOK`）与单复数变化（`payroll`/`payrolls`、`subsidiary`/`subsidiaries`、`bonus`/`bonuses`）。
 - **多格式配置同步与二进制门禁：**
@@ -104,7 +109,7 @@ cargo build --release --locked
 
 ## 快速上手
 
-**不用拿真实项目试。** 准备好 Git 和 v1.3 可执行文件后，在本仓库根目录任选一条：
+**不用拿真实项目试。** 准备好 Git 和 v2.0 可执行文件后，在本仓库根目录任选一条：
 
 ```powershell
 .\examples\run-demo.ps1
@@ -114,7 +119,7 @@ cargo build --release --locked
 sh examples/run-demo.sh
 ```
 
-两条命令都会将两个 **100% 虚构**的夜班泊位服务复制到新建的临时目录：一个是 Spring/MyBatis 任务，一个是 Go JSON 服务。你会看到 `MooringPolicy` 在 L3 代码和提问中变成同一别名，在交付目录**旁边**可以打开 `audit.html`。最后，核对回填预览：仅把泊位上限从 24 改为 36，原始中文注释不变，两份映射库仍以密文保存。[查看示例、离线运行原服务或指定已解压的 CLI](examples/README.md)。
+两条命令都会将三个 **100% 虚构**的夜班泊位服务复制到新建的临时目录：Spring/MyBatis 任务、Go JSON 服务和带 Protobuf 契约的 FastAPI 服务。你会看到 `MooringPolicy` 在 L3 代码和提问中变成同一别名，在交付目录**旁边**可以打开 `audit.html`。最后用 `ingest` 预览并应用模拟网页回复的补丁：仅把泊位上限从 24 改为 36，原始中文注释不变，映射库仍以密文保存。[查看示例、离线运行原服务或指定已解压的 CLI](examples/README.md)。
 
 ### 用在自己的仓库
 
@@ -146,7 +151,7 @@ cosveil restore ./my-enterprise-repo --from ../my-shadow-repo --apply
 
 ## CLI 命令参考
 
-完整的互斥形式见[架构文档中的 v1.3 命令速查](docs/ARCHITECTURE.md#5-v13-command-and-distribution-contracts)。用 `cosveil --version` 确认已安装的版本；`cosveil --help` 和 `cosveil <命令> --help` 可列出它实际接受的参数。
+完整的互斥形式见[架构文档中的 v2.0 命令速查](docs/ARCHITECTURE.md#5-v20-command-and-distribution-contracts)。用 `cosveil --version` 确认已安装的版本；`cosveil --help` 和 `cosveil <命令> --help` 可列出它实际接受的参数。
 
 ### `cosveil init [path]`
 扫描仓库，发现 L1 敏感信息与业务领域词根，创建或增量更新 `.cosveil/config.toml` 与 `.cosveil/vault.json`，并幂等写入 `.cosveil/` 到 `.gitignore`。
@@ -166,9 +171,25 @@ cosveil vault lock --repo . --passphrase-file ../private/vault.pass
 cosveil vault status --repo . --json
 ```
 
-锁定后，让密码管理器通过环境变量 `COSVEIL_PASSPHRASE` 为需要映射库的命令提供同一口令，然后照常执行 `cosveil export . --out ../shadow` 等操作。读取只在内存中解密，保存时会生成新的盐和 nonce。`vault status` 无需口令即可识别文件格式，但不验证认证标签。
+内置格式与 v1.3 相同，使用 RustCrypto 的 PBKDF2-HMAC-SHA256（200,000 轮）和 ChaCha20-Poly1305。锁定后，让密码管理器通过环境变量 `COSVEIL_PASSPHRASE` 为需要映射库的命令提供同一口令。读取只在内存中解密，保存时生成新的盐和 nonce。`vault status` 无需口令即可识别文件格式，但不验证认证标签。
 
 只有需要在**磁盘上恢复明文**时才执行 `cosveil vault unlock --repo . --passphrase-file ../private/vault.pass`。锁定和解锁也接受 `--passphrase-env NAME`，默认读取 `COSVEIL_PASSPHRASE`。口令文件只去掉末尾的一个 LF 或 CRLF，两端空格保留。口令错误或认证失败不会更改文件；没有找回口令的功能。加密不会擦除旧副本，也不保护源码、配置或影子状态文件。加密后的映射库仍不应交付给他人。
+
+#### 改用团队已有的加密工具
+
+如果团队已有 [age](https://github.com/FiloSottile/age/blob/main/doc/age.1.ronn) 密钥，可显式指定受信任的程序。以下是 PowerShell 示例：先将路径改为本机的程序、收件人列表和匹配的私钥文件，后两者都应位于仓库之外。
+
+```powershell
+$env:COSVEIL_VAULT_SEAL_CMD = '["C:/Tools/age/age.exe","--encrypt","-R","D:/Private/team.recipients"]'
+$env:COSVEIL_VAULT_OPEN_CMD = '["C:/Tools/age/age.exe","--decrypt","-i","D:/Private/team.identity"]'
+cosveil vault lock --external --provider-label team-age
+cosveil vault status --json            # 只看 v2 文件头，不启动程序
+cosveil export . --out ../shadow       # 验证旧映射库，用同一模式写回
+```
+
+读取只需 `OPEN_CMD` 对应的环境变量；写回外部映射库需同时设置上述两项。未加 `--external` 或 `--seal-cmd` 的 `vault lock` 仍使用内置口令方式。单次操作也可传 `--seal-cmd 程序` 和多个 `--seal-arg 参数`；解锁时对应 `--open-cmd`、`--open-arg`。变量值可以是单个程序（空格不会拆分），或一个 JSON 参数数组。请指定绝对路径，或仅给程序名，并确保其来自 `PATH` 中可信的绝对目录。CoSVeil 拒绝 `./provider` 这类相对路径；Windows 仅接受 `.exe` 程序。
+
+CoSVeil 不经过 shell，也不从映射库或仓库配置读取命令。标签仅供显示，文件不保存程序、参数或密钥。**外部程序能看到明文，并不受 CoSVeil 的离线边界约束。** 正式使用前，先用临时映射库验证恢复流程。[GnuPG、GmSSL 和 KMS 接入示例与限制](docs/ARCHITECTURE.md#external-vault-providers)。
 
 ### `cosveil prompt (--mask | --unmask)`
 
@@ -179,7 +200,7 @@ cosveil prompt --repo ./my-enterprise-repo --mask --file question.md --out quest
 cosveil prompt --repo ./my-enterprise-repo --unmask --file reply-from-ai.md --out reply-local.md
 ```
 
-默认从标准输入读取 UTF-8，结果写入标准输出；也可选 `--text` 或 `--file`，用 `--out` 指定文件。含有密码时优先使用标准输入或本地文件，避免把明文留在命令历史中。默认沿用最近一次导出的级别；还没有导出时使用 `config.default_level`，也可以显式指定 `--level l1|l2|l3`。L1 只转换凭据和基础设施信息；L2 增加词根和路径；L3 还转换影子中的类型、方法、字段和局部符号。遇到一词多义，可用 Java 或 Go 代码围栏说明语言；SQL 围栏按数据库词汇转换。原文的描述、排版和换行会保留，发出前仍要检查业务内容。
+默认从标准输入读取 UTF-8，结果写入标准输出；也可选 `--text` 或 `--file`，用 `--out` 指定文件。含有密码时优先使用标准输入或本地文件，避免把明文留在命令历史中。默认沿用最近一次导出的级别；还没有导出时使用 `config.default_level`，也可以显式指定 `--level l1|l2|l3`。L1 只转换凭据和基础设施信息；L2 增加词根和路径；L3 还转换影子中的类型、方法、字段和局部符号。遇到一词多义，可用 Java、Go 或 Python 代码围栏说明语言；SQL 围栏按数据库词汇转换。原文的描述、排版和换行会保留，发出前仍要检查业务内容。
 
 默认不会改动本地映射库。临时输入的新凭据也会被掩码，但如果需要在**下一次运行**还原，须用原始提问再执行一次 `--mask --update-vault`。已有映射不受影响。原始问题和还原后的回复都应留在本地。
 
@@ -187,9 +208,9 @@ cosveil prompt --repo ./my-enterprise-repo --unmask --file reply-from-ai.md --ou
 
 ### 先看结构证据，再决定是否掩码
 
-CoSVeil 按文件名和扩展名选择分析器：Java 和 Go 用内置 tree-sitter 语法，依赖清单、SQL 与配置则用确定性文本分析器，不靠模型猜语言。`init --json` 在原有摘要上增加 `findings`（发现）和 `auto_protected_dependencies`（清单保护词）。
+CoSVeil 按文件名和扩展名选择分析器：Java、Go 和 Python 用内置 tree-sitter 语法，依赖清单、SQL 与配置则用确定性文本分析器，不靠模型猜语言。`init --json` 在原有摘要上增加 `findings`（发现）和 `auto_protected_dependencies`（清单保护词）。
 
-- **OrgOrProject / High**：项目自己的 Maven 坐标、Go 模块路径或 Java 包根可以揭示英文代号，如 `phoenix`。`com`、`api`、`service` 等通用段不作为证据。
+- **OrgOrProject / High**：项目自己的 Maven 坐标、Go 模块路径、Python 发行包名或 Java 包根可以揭示英文代号，如 `phoenix`。`com`、`api`、`service` 等通用段不作为证据。
 - **DomainEntity / High**：SQL 表或视图、Java 表注解、MyBatis 类型、REST 资源段、Go 字段标签中的名词值得复核。识别到表名 `order` 并不意味着自动替换所有同名英文词；词典默认行为不变，可以显式固定映射。
 - **PinyinInternal / High**：排除常见英文和技术词后，完整标识符片段须能切成多个合法拼音音节。通常至少五个字母；`kehu`、`yewu`、`kefu` 等少数高辨识度词是短词例外。其余陌生标识符归入 **UnknownTerm / Medium**。置信度指结构证据强度，不是泄密概率。
 - Maven 依赖、插件、已知公共父项目和外部 Go require 模块提供第三方词汇。继承自私有 Maven 父项目的 groupId、同一主机及组织下的 Go 模块均视为内部所有，清单不是开源许可或可信来源的证明。全程不查询远程注册表。向 audit 指定原始 vault 可使用完整的清单保护词，handoff 默认如此；无 vault 时，待审副本不能靠声明一个依赖就把任意私有词加入白名单。
@@ -243,8 +264,8 @@ cosveil export ./repo --out ../go-shadow --only cmd/server,internal/model --deps
 
 `--only <REL_PATH>` 接受文件或目录，可重复传入，也可用逗号分隔。路径相对于**原始仓库**，忽略规则仍然生效。拒绝上级遍历、绝对路径、元数据目录、路径中的符号链接或 Windows 重解析点，以及不含任何可导出文件的目标。选择目录也不会跟随其中的链接。**不传 `--only` 时仍是原来的全仓导出；不能单独传 `--deps`。**
 
-- **`--deps full`**（指定 `--only` 时的默认值）：导出完整目标及其传递依赖。Java 跟随导入、源码中直接使用的全限定类型名、同包源文件及祖先目录的 `pom.xml`。选中 Mapper 接口会带入其 XML，XML 又会带入所引用的类型及跨 Mapper 绑定；DTO 不会反向带入使用它的 SQL；同包 Mapper 仍可能作为同包源文件进入切片。Go 跟随同目录同包文件，以及能在本地模块中找到的导入包和相应的 `go.mod`。不会访问包仓库，也不运行构建工具。
-- **`--deps skeleton`**：明确选中的文件始终完整保留。其余 Java/Go 依赖使用 Tree-sitter 保留声明和签名，方法或函数体替换为抛出异常或调用 `panic` 的桩，Java 初始化块置空；原本没有实现的抽象方法、接口签名不变。跨 Mapper 的完整限定 SQL 引用也会带入相应 XML。Mapper XML 和构建清单不做骨架化，仍按所选脱敏级别完整导出。
+- **`--deps full`**（指定 `--only` 时的默认值）：导出完整目标及其传递依赖。Java 跟随导入、源码中直接使用的全限定类型名、同包源文件及祖先目录的 `pom.xml`。选中 Mapper 接口会带入其 XML，XML 又会带入所引用的类型及跨 Mapper 绑定；DTO 不会反向带入使用它的 SQL；同包 Mapper 仍可能作为同包源文件进入切片。Go 跟随同目录同包文件，以及能在本地模块中找到的导入包和相应的 `go.mod`。Python 优先在本地项目中解析静态导入（包括与标准库同名的 `mailbox.py`），跟随本地模块、父包的 `__init__.py` 和配套清单，支持仓库根目录及 `src/` 布局。不会访问包仓库，也不运行构建工具。
+- **`--deps skeleton`**：明确选中的文件始终完整保留。其余 Java、Go 和 Python 依赖使用 Tree-sitter 保留声明和签名，方法或函数体替换为桩；Python 函数体使用 `raise NotImplementedError("cosveil:skeleton")`，lambda 表达式的函数体替换为 `None`，包括默认参数中的 lambda，Java 初始化块置空；原本没有实现的抽象方法、接口签名不变。跨 Mapper 的完整限定 SQL 引用也会带入相应 XML。Mapper XML 和构建清单（包括 `setup.py`）不做骨架化，仍按所选脱敏级别完整导出。
 - **`--deps none`**：仅导出指定文件和目录内容，不自动附带依赖。
 
 有名字的 Java 包按包名跨源码目录匹配。如果不同模块恰好用了同一个包名，而你需要严格隔离它们，请用 `--deps none` 逐项选文件。骨架通过语法检查，但不是可运行的实现。例如，Go 导入可能仅在被去掉的函数体里用到，Java 构造函数也可能需要特定的父类调用。声明、字段或常量值以及被移除代码体以外的注释，仍按常规规则脱敏、审计。若任务依赖反射资源、生成文件或 `go:embed` 资源，请明确选中它们。
@@ -268,6 +289,22 @@ cosveil export ./repo --out ../go-shadow --only cmd/server,internal/model --deps
 | `--show-snippets` | 在审计结果中包含原始代码行片段以便本地排查（默认省略/脱敏，防止 CI 日志二次泄密）。 |
 
 例如 `cosveil audit ../my-handoff --html ../privacy-audit.html`，发现问题（退出码 `2`）也会生成报告。报告必须写在审计目录之外：命令不会覆盖刚刚检查过的文件。默认版本不包含源码行，会隐藏含敏感值的位置名称；显式加上 `--show-snippets` 后才显示本地排查用的片段，请勿直接分享。获准放行的二进制文件仍计入“跳过”，不计入“已检查”。可识别的明文或加密映射库文本即使改用已放行的扩展名，也会被拦截。显式指定的 `--vault` 路径不得经过符号链接或重解析点。
+
+### 用 `cosveil ingest` 接收网页对话补丁
+
+请模型按**交付副本中的名称和内容**返回纯 unified diff。保存时去掉 Markdown 围栏。`--from` 应指向生成该交付件的**本地影子工作区**，不是无 Git 的交付目录：
+
+```sh
+cosveil ingest ./original --from ../shadow --patch reply.diff          # 只预览
+cosveil ingest ./original --from ../shadow --patch reply.diff --apply  # 同时更新两边
+# 也可将补丁送入标准输入：cosveil ingest ./original --from ../shadow --patch - --json
+```
+
+预览显示**原名和原始代码**，不要贴回网页。只回填补丁点名的文件；其他影子改动不会夹带进去。若同一文件已有本地影子改动，则预览会包含它相对导出基线的全部变化。文本块必须在指定行匹配当前内容。支持 UTF-8 文本文件的新增、修改和删除，补丁上限为 16 MiB；拒绝二进制、带引号或转义的 Git 路径、重命名和权限变更。需要重命名时，可编辑本地影子工作区，再用普通 `restore`。
+
+如果打完补丁后的字节与导出基线相同，ingest 不会改动原文件；即使使用 `--force`，原文件后来新增的行也会保留。增删文件末尾的换行符属于真实改动。导出时被判定为不可读二进制的文件，即使扩展名是 `.txt`、影子副本后来被改成文本，ingest 和 restore 也不会覆盖它。
+
+`--force` 仅允许覆盖已有原文件的内容漂移，不能绕过路径、链接、补丁上下文或骨架保护，也不能用新文件覆盖已有文件。若依赖需要编辑，请把它列为明确的 `--only` 目标重新导出。应用时，回滚已有文件需要文件系统支持硬链接；执行期间不要同时编辑两边。
 
 ### `cosveil restore [path] --from <SHADOW_DIR>`
 对比影子工作区自基线提交后的全部变更，逆向还原词根、L1 占位符、文件路径及 AI 新造标识符/新文件，强制拦截路径穿越与嵌套 `.git/`/`.cosveil/` 写入，校验原始仓库文件冲突，并预览或应用回填。如果目标文件系统不区分大小写，仅更改大小写的重命名、或两个影子路径映射至同一文件，都会导致冲突，即使使用 `--force` 也不会写入。无法逐一对应原文的脱敏注释同样会阻止回填。

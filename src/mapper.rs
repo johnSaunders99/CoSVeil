@@ -160,11 +160,28 @@ fn advance_escape_end(text: &str, i: usize) -> usize {
 /// YAML, XML, Properties, TOML, JSON, Env, and GoMod.
 /// Correctly handles Java text blocks (`"""..."""`), Go raw backtick strings (`` `...` ``),
 /// and escaped quotes (`"\"payroll\""`)!
-fn scan_lex_regions(content: &str, kind: LanguageKind) -> Vec<LexRegion> {
+fn scan_lex_regions(content: &str, kind: LanguageKind, analysis: &FileAnalysis) -> Vec<LexRegion> {
     let bytes = content.as_bytes();
     let n = bytes.len();
     let mut regions = Vec::new();
     let mut i = 0usize;
+
+    if kind == LanguageKind::Proto {
+        return analysis.strings.iter().map(|s| LexRegion {
+            span: s.span,
+            kind: LexRegionKind::String { is_raw: false },
+        }).collect();
+    }
+    if kind == LanguageKind::Python {
+        return analysis
+            .python_literal_parts
+            .iter()
+            .map(|&(span, is_raw)| LexRegion {
+                span,
+                kind: LexRegionKind::String { is_raw },
+            })
+            .collect();
+    }
 
     let supports_c_comments = matches!(
         kind,
@@ -470,7 +487,12 @@ pub(crate) fn restorable_comments(
     config: &Config,
 ) -> Vec<CommentSpan> {
     let analysis = lang::analyze_file(content, rel_path, config);
-    effective_comments(content, kind, &analysis, &scan_lex_regions(content, kind))
+    effective_comments(
+        content,
+        kind,
+        &analysis,
+        &scan_lex_regions(content, kind, &analysis),
+    )
 }
 
 /// Extract protected byte spans (protected imports, Maven dependencies, XML DOCTYPE/xmlns,
@@ -483,7 +505,12 @@ fn collect_protected_regions_and_idents(
     lex_regions: &[LexRegion],
     config: &Config,
 ) -> (Vec<Span>, BTreeSet<String>, BTreeSet<String>) {
-    let mut protected_spans: Vec<Span> = Vec::new();
+    let mut protected_spans: Vec<Span> = analysis
+        .structural_spans
+        .iter()
+        .filter(|(role, _)| role == "Python packaging key")
+        .map(|(_, s)| *s)
+        .collect();
     let mut protected_idents: BTreeSet<String> = analysis
         .protected_identifiers
         .iter()
@@ -514,6 +541,19 @@ fn collect_protected_regions_and_idents(
         }
     }
 
+    for t in analysis
+        .tokens
+        .iter()
+        .filter(|t| matches!(kind, LanguageKind::Python | LanguageKind::Proto) && t.protected && t.kind != SymbolKind::Comment)
+    {
+        if !analysis
+            .comments
+            .iter()
+            .any(|c| c.span.start <= t.span.start && t.span.end <= c.span.end)
+        {
+            protected_spans.push(t.span);
+        }
+    }
     for imp in &analysis.imports {
         if imp.is_external_protected {
             protected_spans.push(imp.span);
@@ -772,7 +812,7 @@ pub fn discover_repo_vocabulary(
         }
 
         let analysis = lang::analyze_file(content, rel_path, config);
-        let lex_regions = scan_lex_regions(content, kind);
+        let lex_regions = scan_lex_regions(content, kind, &analysis);
         let comments = effective_comments(content, kind, &analysis, &lex_regions);
         let (protected_spans, file_protected, _protected_go_pkgs) =
             collect_protected_regions_and_idents(content, kind, &analysis, &lex_regions, config);
@@ -1045,8 +1085,15 @@ pub(crate) fn map_indexed_path(
                 || stemmer::forward_map_identifier(part, vault, false),
                 |s| s.to_string(),
             ));
-        } else if part.starts_with('.') {
-            // Preserve dotfiles (`.gitignore`, `.env`, `.env.prod`)
+        } else if part.starts_with('.')
+            || matches!(*part, "pyproject.toml" | "setup.cfg" | "setup.py" | "requirements.txt")
+            || (kind == LanguageKind::Python
+                && matches!(
+                    *part,
+                    "__init__.py" | "__main__.py" | "__init__.pyi" | "__main__.pyi"
+                ))
+        {
+            // Preserve package entrypoints, packaging manifests and dotfiles (`.gitignore`, `.env`, `.env.prod`)
             mapped_parts.push((*part).to_string());
         } else if let Some((file_stem, ext)) = part.rsplit_once('.') {
             let mapped_stem = plan.and_then(|p| p.filename.clone())
@@ -1125,6 +1172,11 @@ pub fn reverse_map_file_path(
 fn redact_comment_preserve_lines(raw_comment: &str, kind: LanguageKind, is_block: bool) -> String {
     let line_breaks: Vec<&str> = collect_line_breaks(raw_comment);
     let num_breaks = line_breaks.len();
+    if kind == LanguageKind::Python && is_block {
+        // Only parser-confirmed docstring expressions arrive here. Use one canonical
+        // string delimiter even for raw/single-quoted originals; keep every line break.
+        return format!("\"\"\"[comment]{}\"\"\"", line_breaks.concat());
+    }
 
     if !is_block || num_breaks == 0 {
         return match kind {
@@ -1139,6 +1191,7 @@ fn redact_comment_preserve_lines(raw_comment: &str, kind: LanguageKind, is_block
             LanguageKind::Yaml
             | LanguageKind::Properties
             | LanguageKind::Toml
+            | LanguageKind::Python
             | LanguageKind::Env => "# [comment]".to_string(),
             _ => {
                 if raw_comment.starts_with("/*") {
@@ -1439,7 +1492,8 @@ fn forward_map_slice(
             // exempt same-spelling project names outside the SQL context.
             if let Some(replacement) = plan.and_then(|p| p.tokens.get(&tok_abs_span)) {
                 out.push_str(replacement);
-            } else if sql_keywords.contains(&tok_abs_span)
+            } else if (kind == LanguageKind::Python && lang::python::reserved(tok))
+                || sql_keywords.contains(&tok_abs_span)
                 || is_xml_tag_name
                 || is_go_protected_member
                 || is_cosveil_l1_placeholder(tok)
@@ -1485,7 +1539,7 @@ fn apply_comments_only(
     if comment_policy == EffectiveCommentPolicy::Keep {
         return content.to_string();
     }
-    let lex_regions = scan_lex_regions(content, kind);
+    let lex_regions = scan_lex_regions(content, kind, analysis);
     let comments = effective_comments(content, kind, analysis, &lex_regions);
     if comments.is_empty() {
         return content.to_string();
@@ -1523,7 +1577,30 @@ pub fn anonymize_content(
     vault: &mut Vault,
     config: &Config,
 ) -> Result<String> {
-    anonymize_indexed(content, rel_path, kind, level, comment_policy, vault, config, None)
+    if kind == LanguageKind::Python && level != AnonymizationLevel::L1 {
+        let files = [(rel_path.to_owned(), content.to_owned())];
+        let plan = crate::l3::python_plan(&files, config, vault, level == AnonymizationLevel::L3)?;
+        return anonymize_indexed(
+            content,
+            rel_path,
+            kind,
+            level,
+            comment_policy,
+            vault,
+            config,
+            plan.get(rel_path),
+        );
+    }
+    anonymize_indexed(
+        content,
+        rel_path,
+        kind,
+        level,
+        comment_policy,
+        vault,
+        config,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1571,10 +1648,19 @@ pub(crate) fn anonymize_indexed(
 
     // Step 2: Static analysis + lex regions + protected regions on `after_l1`
     let analysis = lang::analyze_file(&after_l1, rel_path, config);
-    let lex_regions = scan_lex_regions(&after_l1, kind);
+    let lex_regions = scan_lex_regions(&after_l1, kind, &analysis);
     let comments = effective_comments(&after_l1, kind, &analysis, &lex_regions);
-    let (protected_spans, protected_idents, protected_go_pkgs) =
+    let (mut protected_spans, protected_idents, protected_go_pkgs) =
         collect_protected_regions_and_idents(&after_l1, kind, &analysis, &lex_regions, config);
+    if let Some(plan) = plan.filter(|_| kind == LanguageKind::Python && analysis.python_syntax_valid) {
+        // The single-file analyzer assumes a stdlib-looking import and its
+        // selectors are external. A complete repository plan can prove a local
+        // module or a dataclass keyword instead. Only open spans where it
+        // actually supplies a different spelling; other protection is unchanged.
+        protected_spans.retain(|s| !plan.tokens.range(Span::new(s.start, s.start)..)
+            .take_while(|(t, _)| t.start < s.end)
+            .any(|(t, value)| t.end <= s.end && value != &after_l1[t.start..t.end]));
+    }
 
     // Record L1 placeholder spans so L2/L3 never touch placeholders
     let l1_spans: Vec<Span> = l1::find_l1_placeholder_spans(&after_l1, vault)
@@ -1845,6 +1931,28 @@ pub(crate) fn reverse_identifier(token: &str, l3: bool, vault: &Vault, go: bool)
     stemmer::reverse_map_identifier(token, vault, go)
 }
 
+/// A qualified enum label belongs to its receiver. For an unqualified switch
+/// label or static import use, only accept an unambiguous generated spelling
+/// that did not already occur literally anywhere in the original inventory.
+fn reverse_java_case<'a>(prefix: &str, token: &str, vault: &'a Vault) -> Option<&'a str> {
+    let enums = vault.java_case_labels.get(token)?;
+    if let Some(path) = prefix.trim_end().strip_suffix('.') {
+        let en = path.trim_end()
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()?;
+        if !en.is_empty() {
+            return enums.get(en).map(String::as_str);
+        }
+    }
+    let mut names = enums.values();
+    let first = names.next()?;
+    if names.all(|s| s == first) && !vault.reserved_repo_tokens.contains(&token.to_ascii_lowercase()) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
 /// Reverse-map L3 symbols + L2 stems inside a non-L1 text slice, respecting string escape
 /// sequences (`\"`, `\n`, `\t`, `\\`) when inside quoted strings.
 fn reverse_map_non_l1_slice(
@@ -1911,6 +2019,12 @@ fn reverse_map_non_l1_slice(
             }
             let tok = &slice[start..i];
 
+            if kind == LanguageKind::Java && level == AnonymizationLevel::L3 && !in_double_quote {
+                if let Some(label) = reverse_java_case(&slice[..start], tok, vault) {
+                    out.push_str(label);
+                    continue;
+                }
+            }
             out.push_str(&reverse_identifier(tok, level == AnonymizationLevel::L3, vault, preserve_go_vis));
         } else {
             let ch = slice[i..].chars().next().unwrap();
@@ -1943,6 +2057,51 @@ pub fn reverse_map_content(
 
     if level == AnonymizationLevel::L1 {
         return l1::unmask_l1(shadow_content, vault);
+    }
+
+    if kind == LanguageKind::Python {
+        // Segment genuine Python escapes, not backslashes inside raw strings. In
+        // '\nvelrik' the escape and the word have no ASCII identifier boundary.
+        let mut special: BTreeMap<Span, String> = l1_spans.into_iter().collect();
+        if let Some(t) = lang::python::tree(shadow_content) {
+            lang::python::visit(t.root_node(), |n| {
+                if matches!(n.kind(), "escape_sequence" | "string_start" | "string_end") {
+                    let sp = lang::python::span(n);
+                    if !special
+                        .range(..Span::new(sp.end, 0))
+                        .next_back()
+                        .map_or(false, |(p, _)| sp.start < p.end)
+                    {
+                        special.insert(sp, shadow_content[sp.start..sp.end].into());
+                    }
+                }
+            });
+        }
+        let mut out = String::with_capacity(shadow_content.len());
+        let mut at = 0;
+        let words = |s: &str, out: &mut String| {
+            let mut pos = 0;
+            for_each_ident_token(s, false, |a, b, word| {
+                out.push_str(&s[pos..a]);
+                out.push_str(&reverse_identifier(
+                    word,
+                    level == AnonymizationLevel::L3,
+                    vault,
+                    false,
+                ));
+                pos = b;
+            });
+            out.push_str(&s[pos..]);
+        };
+        for (sp, replacement) in special {
+            if sp.start >= at {
+                words(&shadow_content[at..sp.start], &mut out);
+                out.push_str(&replacement);
+                at = sp.end;
+            }
+        }
+        words(&shadow_content[at..], &mut out);
+        return out;
     }
 
     let mut out = String::with_capacity(shadow_content.len());

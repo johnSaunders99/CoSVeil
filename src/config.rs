@@ -93,6 +93,9 @@ fn default_ignore_patterns() -> Vec<String> {
         ".vscode/".to_string(),
         "*.class".to_string(),
         "*.jar".to_string(),
+        "__pycache__/".to_string(),
+        "*.pyc".to_string(),
+        ".venv/".to_string(),
         "*.war".to_string(),
     ]
 }

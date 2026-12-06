@@ -139,13 +139,7 @@ pub(crate) fn run(args: PromptArgs) -> Result<()> {
         )?
     };
 
-    if let Some(updated) = save {
-        output::reject_links(&config::vault_path(repo))?;
-        verify_cosveil_dir_not_symlinked(repo)?;
-        // save compares the raw revision under the exclusive vault writer guard.
-        updated.save(repo)?;
-    }
-    match args.out {
+    let publish = || match args.out {
         Some(path) => {
             // Stdin can remain open while another process publishes a shadow or
             // handoff. Use the current ownership record for the final guard.
@@ -162,6 +156,13 @@ pub(crate) fn run(args: PromptArgs) -> Result<()> {
             .lock()
             .write_all(result.as_bytes())
             .map_err(Into::into),
+    };
+    if let Some(updated) = save {
+        output::reject_links(&config::vault_path(repo))?;
+        verify_cosveil_dir_not_symlinked(repo)?;
+        updated.save_and_publish(repo, true, publish)
+    } else {
+        publish()
     }
 }
 
@@ -191,11 +192,12 @@ impl Translator<'_> {
             Kind::Sql => lang::analyze_file(text, Path::new("prompt.sql"), self.cfg),
             Kind::Java => lang::analyze_file(text, Path::new("Prompt.java"), self.cfg),
             Kind::Go => lang::analyze_file(text, Path::new("prompt.go"), self.cfg),
+            Kind::Python => lang::analyze_file(text, Path::new("prompt.py"), self.cfg),
             _ => FileAnalysis::default(),
         };
         let mut roles = BTreeMap::new();
         let mut locals = BTreeSet::new();
-        if self.mask && self.level == Level::L3 && matches!(kind, Kind::Java | Kind::Go) {
+        if self.mask && self.level == Level::L3 && kind.is_source_code() {
             use crate::types::{SymbolKind::*, Visibility};
             for t in &analysis.tokens {
                 let role = match t.kind {
@@ -246,11 +248,17 @@ impl Translator<'_> {
                     i += 1;
                 }
                 let token = &text[start..i];
-                let protected = analysis.sql_keywords.contains(&Span::new(start, i))
+                let protected = (kind == Kind::Python && lang::python::reserved(token))
+                    || analysis.sql_keywords.contains(&Span::new(start, i))
                     || analysis.imports.iter().any(|p| {
                         p.is_external_protected && p.span.start <= start && i <= p.span.end
                     })
-                    || analysis.protected_identifiers.contains(token);
+                    || analysis.protected_identifiers.contains(token)
+                    || (kind == Kind::Python
+                        && analysis
+                            .tokens
+                            .iter()
+                            .any(|t| t.protected && t.span == Span::new(start, i)));
                 if protected {
                     out.push_str(token);
                 } else if self.mask {
@@ -331,6 +339,7 @@ fn markdown_parts(text: &str) -> Vec<(Span, Option<Kind>)> {
                     .as_str()
                 {
                     "java" => Kind::Java,
+                    "python" | "py" | "pyi" => Kind::Python,
                     "go" | "golang" => Kind::Go,
                     "sql" => Kind::Sql,
                     "properties" | "props" => Kind::Properties,

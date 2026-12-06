@@ -177,6 +177,29 @@ pub enum Commands {
         show_snippets: bool,
     },
 
+    /// Preview or apply a web AI's unified text patch to shadow paths and reverse-map its edits.
+    Ingest {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long, value_name = "REPO_DIR")]
+        repo: Option<PathBuf>,
+        #[arg(long, value_name = "SHADOW_DIR")]
+        from: PathBuf,
+        /// UTF-8 unified diff file, or - for stdin. No code from the patch is executed.
+        #[arg(long, value_name = "FILE_OR_DASH")]
+        patch: PathBuf,
+        /// Preview the original-side diff; leave both trees unchanged (default).
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        /// Update the shadow and original after every file has been validated.
+        #[arg(long)]
+        apply: bool,
+        /// Allow drift in existing originals; never override path, hunk or skeleton checks.
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Reverse-map AI edits from a shadow workspace back into the original repository.
     Restore {
         /// Original repository root path (defaults to current working directory).
@@ -215,9 +238,9 @@ pub enum VaultCommand {
         json: bool,
     },
     /// Encrypt the vault atomically; ordinary commands then unlock only in memory.
-    Lock(VaultPassphraseArgs),
+    Lock(VaultLockArgs),
     /// Authenticate and restore the exact plaintext file on disk.
-    Unlock(VaultPassphraseArgs),
+    Unlock(VaultUnlockArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -230,6 +253,37 @@ pub struct VaultPassphraseArgs {
     /// Read passphrase bytes from a private file; one final LF or CRLF is ignored.
     #[arg(long, value_name = "FILE")]
     passphrase_file: Option<PathBuf>,
+}
+
+#[derive(Debug, clap::Args)]
+#[command(group(clap::ArgGroup::new("external_provider").args(["external", "seal_cmd"]).multiple(true)))]
+pub struct VaultLockArgs {
+    #[command(flatten)]
+    pass: VaultPassphraseArgs,
+    /// Use COSVEIL_VAULT_SEAL_CMD unless --seal-cmd is supplied.
+    #[arg(long, conflicts_with_all = ["passphrase_env", "passphrase_file"])]
+    external: bool,
+    /// Trusted executable to seal stdin to stdout (no shell).
+    #[arg(long, value_name = "EXEC", conflicts_with_all = ["passphrase_env", "passphrase_file"])]
+    seal_cmd: Option<String>,
+    /// One literal provider argument; repeat for additional arguments.
+    #[arg(long, value_name = "ARG", requires = "seal_cmd", allow_hyphen_values = true)]
+    seal_arg: Vec<String>,
+    /// Public display label, not a command or key selector.
+    #[arg(long, value_name = "LABEL", requires = "external_provider")]
+    provider_label: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct VaultUnlockArgs {
+    #[command(flatten)]
+    pass: VaultPassphraseArgs,
+    /// Trusted executable to open an external vault (default: COSVEIL_VAULT_OPEN_CMD).
+    #[arg(long, value_name = "EXEC", conflicts_with_all = ["passphrase_env", "passphrase_file"])]
+    open_cmd: Option<String>,
+    /// One literal provider argument; repeat for additional arguments.
+    #[arg(long, value_name = "ARG", requires = "open_cmd", allow_hyphen_values = true)]
+    open_arg: Vec<String>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -269,20 +323,32 @@ pub fn run() -> i32 {
 
 /// Dispatch an already-parsed [`Cli`] command and return the process exit code (`0`, `1`, or `2`).
 pub fn run_with_cli(cli: Cli) -> i32 {
+    use crate::vault::LockAction;
     match cli.command {
         Commands::Vault { action } => result_code(match action {
             VaultCommand::Status { repo, json } => crate::vault::storage_status(&repo, json),
             VaultCommand::Lock(args) => crate::vault::change_lock(
-                &args.repo,
-                true,
-                args.passphrase_env.as_deref(),
-                args.passphrase_file.as_deref(),
+                &args.pass.repo,
+                if args.external || args.seal_cmd.is_some() {
+                    LockAction::External {
+                        cmd: args.seal_cmd.as_deref(),
+                        args: &args.seal_arg,
+                        label: args.provider_label.as_deref(),
+                    }
+                } else {
+                    LockAction::Builtin
+                },
+                args.pass.passphrase_env.as_deref(),
+                args.pass.passphrase_file.as_deref(),
             ),
             VaultCommand::Unlock(args) => crate::vault::change_lock(
-                &args.repo,
-                false,
-                args.passphrase_env.as_deref(),
-                args.passphrase_file.as_deref(),
+                &args.pass.repo,
+                LockAction::Unlock {
+                    cmd: args.open_cmd.as_deref(),
+                    args: &args.open_arg,
+                },
+                args.pass.passphrase_env.as_deref(),
+                args.pass.passphrase_file.as_deref(),
             ),
         }),
         Commands::Prompt(args) => result_code(crate::prompt::run(args)),
@@ -473,6 +539,9 @@ pub fn run_with_cli(cli: Cli) -> i32 {
                 }
             }
         }
+        Commands::Ingest { path, repo, from, patch, dry_run: _, apply, force, json } => result_code(crate::ingest::run(
+            RestoreOptions { repo_root: repo.unwrap_or(path), shadow_dir: from, apply }, patch, force, json
+        )),
         Commands::Restore {
             path,
             repo,

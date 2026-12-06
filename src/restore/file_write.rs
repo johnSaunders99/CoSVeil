@@ -5,13 +5,13 @@ use std::io::{self, Write};
 use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Destination {
+pub(crate) enum Destination {
     Existing,
     New,
     Either,
 }
 
-pub(super) fn publish(path: &Path, bytes: &[u8], mode: Destination) -> io::Result<()> {
+pub(crate) fn publish(path: &Path, bytes: &[u8], mode: Destination) -> io::Result<()> {
     let old = match fs::symlink_metadata(path) {
         Ok(_) if mode == Destination::New => {
             return Err(io::Error::new(

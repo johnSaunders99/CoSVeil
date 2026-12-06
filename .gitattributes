@@ -1,3 +1,5 @@
 # A portable shell entrypoint must keep LF even in Windows checkouts.
 examples/run-demo.sh text eol=lf
 examples/demo-inputs.txt text eol=lf
+# Keep published grammar sources byte-identical in Windows worktrees.
+vendor/tree-sitter-python-0.20.4/** text eol=lf
