@@ -85,3 +85,34 @@ class ReleaseGate(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         release["package_executable"](exe, target, out, ())
                     self.assertEqual(bundle.read_bytes(), accepted)
+
+    def test_each_binary_must_report_its_own_manifest_and_tag(self):
+        check = release["verify_version"]
+        check("cosveil-gui", "2.1.0", "cosveil-gui 2.1.0", "v2.1.0")
+        for report, tag in [("cosveil 2.1.0", None), ("cosveil-gui 2.0.0", None),
+                            ("cosveil-gui 2.1.0", "v2.0.0")]:
+            with self.assertRaises(ValueError):
+                check("cosveil-gui", "2.1.0", report, tag)
+
+    def test_companion_packages_pass_the_same_archive_gate(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            for target, name, suffix, magic in [
+                ("x86_64-pc-windows-msvc", "cosveil-gui.exe", ".zip", b"MZ"),
+                ("x86_64-unknown-linux-gnu", "cosveil-gui", ".tar.gz", b"\x7fELF"),
+                ("aarch64-apple-darwin", "cosveil-gui", ".tar.gz", b"\xcf\xfa\xed\xfe"),
+            ]:
+                exe, out = base / name, base / "dist"
+                archive = out / ("cosveil-gui-" + target + suffix)
+                exe.write_bytes(magic + b"clean")
+                release["package_executable"](exe, target, out, (), "cosveil-gui")
+                release["inspect_archive"](archive, name, ())
+                with self.assertRaises(ValueError):
+                    release["inspect_archive"](archive, name.replace("-gui", ""), ())
+                good = archive.read_bytes()
+                for bad in [b"/home/ci"] + ([b"WinHTTP.DLL", b"ws2_32.dll", b"RSDS", b".PDB"] if suffix == ".zip" else []):
+                    with self.subTest(target=target, bad=bad):
+                        exe.write_bytes(magic + bad)
+                        with self.assertRaises(ValueError):
+                            release["package_executable"](exe, target, out, (), "cosveil-gui")
+                        self.assertEqual(archive.read_bytes(), good)

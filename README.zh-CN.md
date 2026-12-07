@@ -1,4 +1,4 @@
-# CoSVeil 2.0 (CodeSyncVeil)
+# CoSVeil 2.1 (CodeSyncVeil)
 
 > **100% 离线、双向可逆的企业代码库脱敏与 AI 变更精准回填工具（Rust 单二进制 CLI）。**
 
@@ -107,9 +107,25 @@ cargo build --release --locked
 
 正式标签发布包含 Linux x64、macOS arm64/x64 和 Windows x64 的无调试符号可执行文件，以及 `SHA256SUMS.txt`。请先校验压缩包；本地开发构建不等于经过路径检查的发布产物。发布工具链固定为 Rust 1.85.1，兼容性仍用 1.64.0 检查。所有平台都会从压缩包中读回可执行文件，拒绝构建目录和用户目录路径，即使它们来自预编译标准库。Windows 还会拒绝 PDB、CodeView 和网络 DLL 标记。
 
+## 原生桌面伴侣（可选）
+
+将校验过的 **`cosveil-gui`** 与 **`cosveil`** 放在同一目录（Windows 下均为 `.exe`），并确保本机装有 Git。两个程序分别打包；只用 CLI 不需要安装图形库。
+
+```sh
+cosveil gui ./my-enterprise-repo
+# 非标准安装位置：指定受信任的绝对路径，而非 ./cosveil-gui。
+cosveil-gui --repo ./my-enterprise-repo --cli /opt/cosveil/bin/cosveil
+```
+
+标题栏显示 *Uninitialized* 时先点 **Init repo**。**Export & slice** 默认完整导出；勾选文件后进入切片模式。即使刷新后最后一个选中文件消失，也不会自动扩大范围：请重新选择文件，或明确点击 **Switch to full export**。**Handoff gate** 先审计影子，再独立审计并发布不含 Git 的交付副本。**Prompt studio** 在本地翻译提问或回复，不调用模型。**Changes** 可预览粘贴或拖入的补丁，也可预览影子工作区的改动；先核对原始侧差异与冲突，再确认回填。更改 **force** 后须重新预览。相对目标路径以所选仓库为起点，例如 `../my-shadow`。
+
+界面只通过本机子进程管道调用 CLI，不启动 localhost 服务、WebView 或浏览器，不发送遥测。**Session credentials** 绑定当前仓库的目录身份；即使路径相同，替换目录也会使会话失效。界面只通过子进程环境将凭据传给 CLI，不写入文件、参数或日志。清除时会擦除界面持有的缓冲区，但不保证擦除创建进程时或操作系统中的临时副本。外部映射库应使用受信任的离线提供程序；JSON 数组中的参数会成为**提供程序的命令行参数**，不要在其中填写密钥。中文显示使用已安装的系统字体。原文片段默认隐藏；提示词、还原的回复、剪贴板与回填差异均应当作私密内容。
+
+脚本可用 `cosveil restore --repo ORIGINAL --from SHADOW --dry-run --json` 读取 `applied`、`baseline_commit`、`plan_digest`、`operations`（操作类型、两侧路径及统一差异）和 `conflicts`。核对后保留相同输入与 force 设置，改用 `--apply --expect-plan <plan_digest>`。即使二进制文件的差异说明相同，只要实际字节不同，CLI 也会在写入前拒绝。`ingest` 支持同一机制；原有文本输出及不带摘要的 CLI 回填仍然可用。
+
 ## 快速上手
 
-**不用拿真实项目试。** 准备好 Git 和 v2.0 可执行文件后，在本仓库根目录任选一条：
+**不用拿真实项目试。** 准备好 Git 和 v2.1 可执行文件后，在本仓库根目录任选一条：
 
 ```powershell
 .\examples\run-demo.ps1
@@ -151,7 +167,7 @@ cosveil restore ./my-enterprise-repo --from ../my-shadow-repo --apply
 
 ## CLI 命令参考
 
-完整的互斥形式见[架构文档中的 v2.0 命令速查](docs/ARCHITECTURE.md#5-v20-command-and-distribution-contracts)。用 `cosveil --version` 确认已安装的版本；`cosveil --help` 和 `cosveil <命令> --help` 可列出它实际接受的参数。
+完整的互斥形式见[架构文档中的 v2.1 命令速查](docs/ARCHITECTURE.md#5-v21-command-and-distribution-contracts)。用 `cosveil --version` 确认已安装的版本；`cosveil --help` 和 `cosveil <命令> --help` 可列出它实际接受的参数。
 
 ### `cosveil init [path]`
 扫描仓库，发现 L1 敏感信息与业务领域词根，创建或增量更新 `.cosveil/config.toml` 与 `.cosveil/vault.json`，并幂等写入 `.cosveil/` 到 `.gitignore`。

@@ -1,5 +1,6 @@
 # Rust build artifacts
 /target/
+/gui/target/
 /dist/
 **/*.rs.bk
 

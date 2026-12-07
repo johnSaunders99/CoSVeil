@@ -96,6 +96,52 @@ impl Test {
 }
 
 #[test]
+fn guarded_ingest_binds_shadow_only_reversions_with_identical_original_reports() {
+    let t = Test::with_notes(b"base\n");
+    let name = shadow_path_for(&t.repo, &t.shadow, "notes.txt");
+    let revert = |from| {
+        format!(
+            "--- a/{0}\n+++ b/{0}\n@@ -1 +1 @@\n-{1}\n+base\n",
+            name, from
+        )
+    };
+    let preview = |patch: &str| {
+        let out = t.run(patch, &["--dry-run", "--json"]);
+        out.assert_success("preview");
+        serde_json::from_str::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    write_text(&t.shadow, &name, "first\n");
+    let a = preview(&revert("first"));
+    write_text(&t.shadow, &name, "second\n");
+    let b = preview(&revert("second"));
+    assert_eq!(a["operations"], serde_json::json!([]));
+    assert_eq!(b["operations"], a["operations"]);
+    assert_ne!(a["plan_digest"], b["plan_digest"]);
+    let before = t.snapshot();
+    let refuse = t.run(
+        &revert("second"),
+        &[
+            "--apply",
+            "--expect-plan",
+            a["plan_digest"].as_str().unwrap(),
+        ],
+    );
+    assert_ne!(refuse.code, 0);
+    assert!(refuse.stderr.contains("plan changed"));
+    assert_eq!(t.snapshot(), before);
+    t.run(
+        &revert("second"),
+        &[
+            "--apply",
+            "--expect-plan",
+            b["plan_digest"].as_str().unwrap(),
+        ],
+    )
+    .assert_success("unchanged shadow-only plan");
+    assert_eq!(read_text(&t.shadow, &name), "base\n");
+}
+
+#[test]
 fn baseline_noop_never_conflicts_with_or_overwrites_local_additions() {
     let t = Test::with_notes(b"one\n");
     let name = shadow_path_for(&t.repo, &t.shadow, "notes.txt");

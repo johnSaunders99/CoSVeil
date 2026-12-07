@@ -1,7 +1,5 @@
 //! Launch the validated pathname with execve, not execvp (which may invoke a
 //! shell on ENOEXEC). Command still owns pipe setup, chdir and error reporting.
-use super::{OPEN_ENV, SEAL_ENV};
-use crate::vault::DEFAULT_ENV;
 use std::{ffi::CString, os::raw::c_char, ptr};
 use zeroize::Zeroize;
 
@@ -42,12 +40,7 @@ impl Drop for StringTable {
 }
 
 fn env_entry(key: &[u8], value: &[u8]) -> Option<CString> {
-    if [SEAL_ENV, OPEN_ENV, DEFAULT_ENV]
-        .iter()
-        .any(|s| key == s.as_bytes())
-        || key.contains(&0)
-        || value.contains(&0)
-    {
+    if key.contains(&0) || value.contains(&0) {
         return None;
     }
     let mut entry = Vec::with_capacity(key.len() + 1 + value.len());
@@ -58,15 +51,16 @@ fn env_entry(key: &[u8], value: &[u8]) -> Option<CString> {
 }
 
 #[cfg(unix)]
-pub(super) fn install(command: &mut std::process::Command) -> crate::types::Result<()> {
+pub(crate) fn install(command: &mut std::process::Command) -> std::io::Result<()> {
     use std::{
         env, io,
         os::unix::{ffi::OsStrExt, process::CommandExt},
     };
 
     let c_string = |s: &std::ffi::OsStr| {
-        CString::new(s.as_bytes())
-            .map_err(|_| super::error("external provider arguments must be NUL-free"))
+        CString::new(s.as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "NUL in executable or argument")
+        })
     };
     let exe = c_string(command.get_program())?;
     let mut args = vec![exe.clone()];
@@ -74,11 +68,25 @@ pub(super) fn install(command: &mut std::process::Command) -> crate::types::Resu
         args.push(c_string(arg)?);
     }
     let argv = StringTable::new(args);
-    let envp = StringTable::new(
-        env::vars_os()
-            .filter_map(|(key, value)| env_entry(key.as_bytes(), value.as_bytes()))
-            .collect(),
-    );
+    // All callers inherit the environment and use env/env_remove (not env_clear).
+    let overrides: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+    let entries = env::vars_os()
+        .filter(|(key, _)| !overrides.contains_key(key.as_os_str()))
+        .filter_map(|(k, v)| env_entry(k.as_bytes(), v.as_bytes()))
+        .chain(
+            overrides
+                .iter()
+                .filter_map(|(k, v)| env_entry(k.as_bytes(), v.as_ref()?.as_bytes())),
+        )
+        .collect();
+    let envp = StringTable::new(entries);
+    extern "C" {
+        fn execve(
+            path: *const c_char,
+            argv: *const *const c_char,
+            envp: *const *const c_char,
+        ) -> i32;
+    }
 
     // SAFETY: Allocate and snapshot everything above, in the parent. std
     // has already set up cwd and fds in the child. execve is async-signal-safe;
@@ -86,7 +94,7 @@ pub(super) fn install(command: &mut std::process::Command) -> crate::types::Resu
     // would let std continue to execvp), allocate, log, panic or take a lock.
     unsafe {
         command.pre_exec(move || {
-            libc::execve(exe.as_ptr(), argv.as_ptr(), envp.as_ptr());
+            execve(exe.as_ptr(), argv.as_ptr(), envp.as_ptr());
             Err(io::Error::last_os_error())
         });
     }
@@ -101,9 +109,6 @@ mod tests {
     fn environment_is_byte_preserving_sanitized_and_null_terminated() {
         let kept = env_entry(b"TEST", b"\xff=a b").unwrap();
         assert_eq!(kept.as_bytes(), b"TEST=\xff=a b");
-        for name in [SEAL_ENV, OPEN_ENV, DEFAULT_ENV] {
-            assert!(env_entry(name.as_bytes(), b"private").is_none());
-        }
         assert!(env_entry(b"BAD\0NAME", b"v").is_none());
         assert!(env_entry(b"NAME", b"v\0").is_none());
         let table = StringTable::new(vec![kept]);

@@ -11,6 +11,11 @@ mod audit_html;
 mod output;
 mod prompt;
 pub mod cli;
+mod gui_launch;
+mod native_tool;
+mod os_path;
+#[cfg(any(unix, test))]
+mod direct_exec;
 pub mod discovery;
 mod classify;
 mod handoff;

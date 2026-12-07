@@ -9,7 +9,8 @@
 //! - `cosveil prompt (--mask | --unmask) [--repo DIR] [--level LEVEL] [--text STR | --file FILE] [--out FILE] [--update-vault]`
 //! - `cosveil export [path] --out <shadow-dir> [--level l1|l2|l3] [--only PATH]... [--deps full|skeleton|none] [--force] [--json]`
 //! - `cosveil audit <shadow-dir> [--vault <path>] [--config <path>] [--format text|json] [--json] [--html FILE] [--allow-opaque-ext <ext>...] [--show-snippets]`
-//! - `cosveil restore [path] --from <shadow-dir> [--repo <orig-dir>] [--dry-run] [--apply] [--force]`
+//! - `cosveil gui [path] [--repo DIR] [--bin EXEC]`
+//! - `cosveil restore [path] --from <shadow-dir> [--repo <orig-dir>] [--dry-run] [--apply] [--force] [--json]`
 //!
 //! Exit code contract:
 //! - `0`: success (and `audit` passed with 0 findings)
@@ -21,7 +22,7 @@
 use crate::audit::{audit_inspection, format_audit_report, AuditExtraOptions, AuditOptions};
 use crate::export::{run_export_with_selection, DependencyMode, ExportOptions};
 use crate::init::{run_init_with_force, InitOptions};
-use crate::restore::{format_restore_plan, run_restore_with_force, RestoreOptions};
+use crate::restore::{format_restore_plan, restore_with_patch, RestoreOptions};
 use crate::types::{AnonymizationLevel, CosveilError};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::collections::BTreeSet;
@@ -47,6 +48,16 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Open the optional native, offline desktop companion.
+    Gui {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long, value_name = "DIR")]
+        repo: Option<PathBuf>,
+        /// Trusted companion: absolute executable or bare name on PATH.
+        #[arg(long, value_name = "EXEC")]
+        bin: Option<PathBuf>,
+    },
     /// Inspect the private mapping file, or change its encryption at rest.
     Vault {
         #[command(subcommand)]
@@ -194,6 +205,9 @@ pub enum Commands {
         /// Update the shadow and original after every file has been validated.
         #[arg(long)]
         apply: bool,
+        /// Apply only the exact plan_digest returned by a previous JSON preview.
+        #[arg(long, requires = "apply", conflicts_with = "dry_run", value_name = "HEX_SHA256", value_parser = parse_plan_digest)]
+        expect_plan: Option<String>,
         /// Allow drift in existing originals; never override path, hunk or skeleton checks.
         #[arg(long)]
         force: bool,
@@ -221,6 +235,14 @@ pub enum Commands {
         /// Apply reverse-mapped changes cleanly to the original repository.
         #[arg(long = "apply", conflicts_with = "dry_run")]
         apply: bool,
+
+        /// Apply only the exact plan_digest returned by a previous JSON preview.
+        #[arg(long, requires = "apply", conflicts_with = "dry_run", value_name = "HEX_SHA256", value_parser = parse_plan_digest)]
+        expect_plan: Option<String>,
+
+        /// Output the same original-side diff and conflict schema as ingest.
+        #[arg(long)]
+        json: bool,
 
         /// Proceed with restore even if local original files changed since export.
         #[arg(long = "force")]
@@ -325,6 +347,10 @@ pub fn run() -> i32 {
 pub fn run_with_cli(cli: Cli) -> i32 {
     use crate::vault::LockAction;
     match cli.command {
+        Commands::Gui { path, repo, bin } => result_code(crate::gui_launch::launch(
+            &repo.unwrap_or(path),
+            bin.as_deref(),
+        )),
         Commands::Vault { action } => result_code(match action {
             VaultCommand::Status { repo, json } => crate::vault::storage_status(&repo, json),
             VaultCommand::Lock(args) => crate::vault::change_lock(
@@ -539,8 +565,8 @@ pub fn run_with_cli(cli: Cli) -> i32 {
                 }
             }
         }
-        Commands::Ingest { path, repo, from, patch, dry_run: _, apply, force, json } => result_code(crate::ingest::run(
-            RestoreOptions { repo_root: repo.unwrap_or(path), shadow_dir: from, apply }, patch, force, json
+        Commands::Ingest { path, repo, from, patch, dry_run: _, apply, force, json, expect_plan } => result_code(crate::ingest::run(
+            RestoreOptions { repo_root: repo.unwrap_or(path), shadow_dir: from, apply }, patch, force, json, expect_plan.as_deref()
         )),
         Commands::Restore {
             path,
@@ -549,6 +575,8 @@ pub fn run_with_cli(cli: Cli) -> i32 {
             dry_run: _,
             apply,
             force,
+            json,
+            expect_plan,
         } => {
             let repo_root = repo.unwrap_or(path);
             let opts = RestoreOptions {
@@ -556,9 +584,13 @@ pub fn run_with_cli(cli: Cli) -> i32 {
                 shadow_dir: from,
                 apply,
             };
-            match run_restore_with_force(&opts, force) {
+            match restore_with_patch(&opts, force, None, expect_plan.as_deref()) {
                 Ok(plan) => {
-                    println!("{}", format_restore_plan(&plan));
+                    if json {
+                        println!("{}", crate::restore::plan_json(&plan));
+                    } else {
+                        println!("{}", format_restore_plan(&plan));
+                    }
                     0
                 }
                 Err(err) => {
@@ -577,6 +609,14 @@ fn result_code(result: crate::types::Result<()>) -> i32 {
             print_error(&e);
             1
         }
+    }
+}
+
+fn parse_plan_digest(s: &str) -> std::result::Result<String, String> {
+    if s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()) {
+        Ok(s.to_ascii_lowercase())
+    } else {
+        Err("expected a 64-digit hexadecimal SHA-256 review token".into())
     }
 }
 

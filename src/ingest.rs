@@ -11,7 +11,13 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-pub(crate) fn run(opts: RestoreOptions, input: PathBuf, force: bool, json: bool) -> Result<()> {
+pub(crate) fn run(
+    opts: RestoreOptions,
+    input: PathBuf,
+    force: bool,
+    json: bool,
+    expect_plan: Option<&str>,
+) -> Result<()> {
     crate::output::reject_links(&opts.repo_root)?;
     crate::output::reject_links(&opts.shadow_dir)?;
     let mut reader: Box<dyn Read> = if input == Path::new("-") {
@@ -29,23 +35,11 @@ pub(crate) fn run(opts: RestoreOptions, input: PathBuf, force: bool, json: bool)
         return Err(bad("patch exceeds 16 MiB"));
     }
     let sections = patch::parse(&text)?;
-    let plan = restore::restore_with_patch(&opts, force, Some(&sections))?;
+    let plan = restore::restore_with_patch(&opts, force, Some(&sections), expect_plan)?;
     if json {
-        let operations: Vec<_> = plan
-            .operations
-            .iter()
-            .map(|op| {
-                serde_json::json!({
-                    "kind": op.kind, "shadow_rel_path": op.shadow_rel_path,
-                    "original_rel_path": op.original_rel_path, "unified_diff": op.unified_diff
-                })
-            })
-            .collect();
-        println!(
-            "{}",
-            serde_json::json!({"applied": plan.applied, "patch_files": sections.len(),
-            "baseline_commit": plan.baseline_commit, "operations": operations, "conflicts": plan.conflicts})
-        );
+        let mut report = restore::plan_json(&plan);
+        report["patch_files"] = sections.len().into();
+        println!("{}", report);
     } else {
         println!(
             "{} {} patch file(s).",

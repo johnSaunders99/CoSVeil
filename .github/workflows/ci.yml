@@ -100,3 +100,26 @@ jobs:
           - { os: windows-latest, platform: Windows }
     runs-on: ${{ matrix.os }}
     steps: *msrv_steps
+
+  gui-check-and-test:
+    name: Native companion (Rust 1.85.1, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.1
+      - name: Install native display development libraries (no display server needed)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev xorg-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            gui -> target
+      - name: Build the real CLI for subprocess integration tests
+        run: cargo build --locked --bin cosveil
+      - name: Test the isolated GUI workspace headlessly
+        run: cargo test --manifest-path gui/Cargo.toml --locked --all-targets

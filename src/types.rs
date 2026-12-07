@@ -634,6 +634,8 @@ pub struct RestorePlan {
     pub shadow_dir: PathBuf,
     pub original_repo: PathBuf,
     pub baseline_commit: String,
+    #[serde(default)]
+    pub plan_digest: String,
     pub operations: Vec<RestoreFileOp>,
     pub conflicts: Vec<ConflictItem>,
     pub applied: bool,

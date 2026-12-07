@@ -1,4 +1,4 @@
-# CoSVeil 2.0 (CodeSyncVeil)
+# CoSVeil 2.1 (CodeSyncVeil)
 
 > **100% offline, reversible codebase anonymization & surgical diff restoration for AI coding tools.**
 
@@ -107,9 +107,25 @@ The standalone offline binary is created at `target/release/cosveil` (`target\re
 
 Tagged releases package stripped executables for Linux x64, macOS arm64/x64 and Windows x64 with `SHA256SUMS.txt`. Verify the downloaded archive against the checksum before extracting. The release gate reads the executable back from each archive and rejects build and user-profile paths, even if they came from a prebuilt standard library. Windows executables must also be free of PDB/CodeView and networking-DLL markers. Distribution uses Rust 1.85.1; Rust 1.64.0 remains the compatibility gate. A local MSRV build is not necessarily a distributable artifact.
 
+## Native desktop companion (optional)
+
+Place the verified **`cosveil-gui`** beside **`cosveil`** (both `.exe` on Windows). Git must be available locally. The archives are separate: CLI-only installations need no GUI libraries or display.
+
+```sh
+cosveil gui ./my-enterprise-repo
+# For a nonstandard installation, pass a trusted absolute executable.
+cosveil-gui --repo ./my-enterprise-repo --cli /opt/cosveil/bin/cosveil
+```
+
+If the header says *Uninitialized*, choose **Init repo**. **Export & slice** starts in full-export mode. Select a file to start a slice. If its last file disappears, export stops until you select a file or choose **Switch to full export**. **Handoff gate** audits the shadow and publishes a separately audited, Git-free copy. **Prompt studio** masks a private question or unmasks a reply without calling a model. **Changes** previews a pasted/dropped patch or a modified shadow. Review the original-side diff and conflicts before applying; changing **force** requires a new preview. Relative destinations are relative to the selected repository (for example, `../my-shadow`).
+
+The native UI communicates through local subprocess pipes: no localhost service, WebView, telemetry or browser launch. **Session credentials** are bound to this checkout's directory identity. The GUI passes them to the CLI in its child environment, not in arguments, logs or files. It wipes its own buffers on clear; transient process-builder and OS copies are not guaranteed to be wiped. Choose a trusted offline vault provider: values in its JSON argument array become **provider arguments**, so keep keys out of that array. CJK rendering uses an installed system font. Snippets are off by default; treat the original prompt, unmasked output, clipboard and restore diff as private.
+
+For automation, `cosveil restore --repo ORIGINAL --from SHADOW --dry-run --json` returns `applied`, `baseline_commit`, `plan_digest`, `operations` (paths, change kind and unified diff) and `conflicts`. After review, use the same inputs and force setting with `--apply --expect-plan <plan_digest>`. The CLI refuses a mismatch before writing, even if two binary changes have identical display text. `ingest` supports the same guard. The existing text report and unguarded CLI apply remain available.
+
 ## Quickstart
 
-**Try the whole loop without a private repository.** With Git and the v2.0 binary available, run one of these from the checkout:
+**Try the whole loop without a private repository.** With Git and the v2.1 binary available, run one of these from the checkout:
 
 ```powershell
 .\examples\run-demo.ps1
@@ -152,7 +168,7 @@ cosveil restore ./my-enterprise-repo --from ../my-shadow-repo --apply
 
 ## CLI Reference
 
-The [complete v2.0 command synopsis](docs/ARCHITECTURE.md#5-v20-command-and-distribution-contracts) lists the mutually exclusive forms together. Check the installed binary with `cosveil --version`; `cosveil --help` and `cosveil <command> --help` print its accepted arguments.
+The [complete v2.1 command synopsis](docs/ARCHITECTURE.md#5-v21-command-and-distribution-contracts) lists the mutually exclusive forms together. Check the installed binary with `cosveil --version`; `cosveil --help` and `cosveil <command> --help` print its accepted arguments.
 
 ### `cosveil init [path]`
 Scan a repository, detect L1 secrets/infrastructure and unknown business stems, create or incrementally update `.cosveil/config.toml` and `.cosveil/vault.json`, and idempotently append `.cosveil/` to `.gitignore`.

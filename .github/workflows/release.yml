@@ -29,10 +29,15 @@ jobs:
           targets: ${{ matrix.target }}
       - name: Check release rejection fixtures
         run: python -B -m unittest discover -s tests -p test_release.py
-      - name: Build, inspect and package executable only
+      - name: Install native GUI development libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev xorg-dev
+      - name: Build and independently inspect both single-executable archives
         env:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
-        run: python .github/release.py ${{ matrix.target }}
+        run: |
+          python .github/release.py ${{ matrix.target }}
+          python .github/release.py ${{ matrix.target }} --package cosveil-gui
       - uses: actions/upload-artifact@v4
         with:
           name: cosveil-${{ matrix.target }}
@@ -51,7 +56,13 @@ jobs:
       - name: Verify complete matrix and hash final archives
         working-directory: dist
         run: |
-          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 4
+          for pkg in cosveil cosveil-gui; do
+            for target in x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin; do
+              test -f "$pkg-$target.tar.gz"
+            done
+            test -f "$pkg-x86_64-pc-windows-msvc.zip"
+          done
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 8
           sha256sum cosveil-* > SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
       - uses: actions/upload-artifact@v4

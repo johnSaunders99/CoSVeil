@@ -12,7 +12,7 @@
 
 ### Toolchain and MSRV
 
-The compiler floor is **Rust 1.64.0**, Edition 2021, including Windows MSVC. A platform C compiler builds the bundled tree-sitter grammars; parsing is local at runtime. Direct dependencies are pinned. The lockfile selects `libc 0.2.183` for Unix and `errno 0.3.7` to reuse the existing `windows-sys 0.48.0` without a second Windows dependency tree. `winapi-util` is pinned at 0.1.5 (upstream Rust 1.34); 0.1.6 documents 1.72 despite having no manifest `rust-version`. On Rust 1.64, run `python .github/check_lock_msrv.py --probe` to check manifest floors, verify [release-specific upstream evidence](../.github/msrv-evidence.txt), and compile exact locked libraries where no floor was established. That last check establishes compiler compatibility for its configuration, not an upstream support promise. Release distribution uses the separately pinned Rust 1.85.1 compiler. See [CONTRIBUTING.md](../CONTRIBUTING.md) for incompatible APIs and the three locked gates.
+The **core CLI** compiler floor is **Rust 1.64.0**, Edition 2021, including Windows MSVC. A platform C compiler builds the bundled tree-sitter grammars; parsing is local at runtime. Direct dependencies are pinned. The lockfile selects `libc 0.2.183` for Unix and `errno 0.3.7` to reuse the existing `windows-sys 0.48.0` without a second Windows dependency tree. `winapi-util` is pinned at 0.1.5 (upstream Rust 1.34); 0.1.6 documents 1.72 despite having no manifest `rust-version`. On Rust 1.64, run `python .github/check_lock_msrv.py --probe` to check manifest floors, verify [release-specific upstream evidence](../.github/msrv-evidence.txt), and compile exact locked libraries where no floor was established. That last check establishes compiler compatibility for its configuration, not an upstream support promise. Release distribution uses the separately pinned Rust 1.85.1 compiler. See [CONTRIBUTING.md](../CONTRIBUTING.md) for incompatible APIs and the three locked gates.
 
 ### Exact Crate Dependencies (`Cargo.toml`)
 | Crate | Version | Purpose |
@@ -183,7 +183,21 @@ Existing library callers can use these entry points directly:
 - **Mapping and restore** (`src/{stemmer,l1,mapper,restore}.rs`): `stemmer::{split_identifier, singularize, pluralize, apply_segment_case, forward_map_identifier, reverse_map_identifier}`, `l1::{L1Match, shannon_entropy, detect_l1_matches, mask_l1, unmask_l1}`, `mapper::{MappedFile, discover_repo_vocabulary, map_file_path, reverse_map_file_path, anonymize_content, reverse_map_content}`, `restore::{RestoreOptions, run_restore, format_restore_plan}`.
 - **CLI workflows** (`src/{init,export,audit,cli}.rs`): `init::{InitOptions, run_init, ensure_gitignore_entry}`, `export::{ExportOptions, run_export}`, `audit::{AuditOptions, run_audit, format_audit_report}`, `cli::{Cli, Commands, run}`.
 
-## 5. v2.0 command and distribution contracts
+## 5. v2.1 command and distribution contracts
+
+### Native companion boundary
+
+The optional `cosveil-gui` has an independent manifest and lockfile in `gui/`, resolver 3 and Rust 1.85.1. The Rust 1.64 CLI never links eframe, a GUI runtime or new dependencies. Both binaries compile the same native executable resolver. An explicit absolute path or bare PATH name overrides discovery; otherwise the canonical running executable's sibling wins, then absolute PATH directories. Neither implicitly selects a program from the checkout. Windows requires a native `.exe`; Unix companions must be native images and use direct `execve`. The launcher passes only `--repo` and its own canonical `--cli` path.
+
+`gui/src/app/` owns presentation and session state. `runner.rs` builds typed requests, runs the CLI on a worker thread, closes stdin while draining output, then notifies the event loop. Prompt and patch bytes use stdin. `models.rs` consumes CLI JSON, not vault internals. Audit/handoff exit 2 is a structured **blocked** result. Other failures produce classified messages rather than private transcripts. Native rendering uses available OS CJK fonts. Folder browsing and the selection index use the local filesystem.
+
+The session drawer pins a directory handle, checks its OS identity before sending credentials, and zeroizes its owned credential buffers on clear/drop. Its editor exposes bullets, not plaintext, to widget history. Each CLI child gets explicit environment overrides; empty fields remove inherited credentials. The GUI stores no session preferences or history. Its pipe supervisor feeds stdin while draining stdout and stderr, caps prompt/patch input and prompt output at 16 MiB, structured output at 32 MiB and stderr at 64 KiB, and kills/reaps a child on overflow or timeout. A lost write receipt is reported as an uncertain outcome.
+
+Editing the repository, shadow, mode, patch or force policy invalidates approval. Both CLI planners hash the baseline, force policy, sorted conflicts and sorted operation paths/kinds, including SHA-256 hashes for the original and replacement bytes. Renames include both endpoints; ingest also binds its shadow before/after images. Missing files and empty files are distinct. The GUI sends the digest with `--apply --expect-plan`; the applying process checks its fresh plan before the first write and publishes those planned bytes. This is not a lock against concurrent writers.
+
+Build the root CLI first (`cargo build --locked`), then use Rust 1.85.1 for `cargo test --manifest-path gui/Cargo.toml --locked --all-targets`. CI performs both on Linux, macOS and Windows. Set `COSVEIL_TEST_CLI` to a trusted matching CLI if using a nondefault target directory. With both caches populated, add `--offline`; testing the bridge needs no display. In a restricted Windows session, use a writable test temp directory outside a checkout whose ancestors can be inspected (set TEMP and TMP); do not relax path guards.
+
+### Core command interface
 
 Python dataclass fields are keyword arguments at runtime. When a constructor or `dataclasses.replace` receives `**changes`, the export keeps that dataclass's field names (including inherited fields) and matching literal keys. If it cannot resolve the object passed to `replace`, it keeps the field names of all candidate dataclasses. Explicit, resolvable keywords still follow the normal mapping when no dynamic call requires the original spelling.
 
@@ -193,6 +207,8 @@ Each original-side init/export recomputes manifest protection. Trusted dependenc
 
 ```text
 cosveil --help | --version
+cosveil gui [path] [--repo DIR] [--bin EXEC]
+cosveil-gui [--repo DIR] [--cli EXEC] | --help | --version
 cosveil init [path] [--force] [--json]
 cosveil vault status [--repo DIR] [--json]
 cosveil vault lock [--repo DIR] [--passphrase-env VAR | --passphrase-file FILE]
@@ -205,13 +221,15 @@ cosveil prompt (--mask|--unmask) [--repo REPO_DIR] [--level l1|l2|l3] [--text ST
 cosveil handoff --from SHADOW_DIR --out CLEAN_DIR [--repo REPO_DIR] [--vault VAULT_JSON] [--config CONFIG_TOML] [--allow-opaque-ext EXT]... [--show-snippets] [--force] [--json]
 cosveil audit SHADOW_DIR [--vault VAULT_JSON] [--config CONFIG_TOML] [--format text|json] [--json] [--html FILE] [--allow-opaque-ext EXT]... [--show-snippets]
 cosveil status [path] [--json]
-cosveil restore [path] --from SHADOW_DIR [--repo REPO_DIR] [--dry-run|--apply] [--force]
-cosveil ingest [path] --from SHADOW_DIR [--repo REPO_DIR] --patch FILE_OR_DASH [--dry-run|--apply] [--force] [--json]
+cosveil restore [path] --from SHADOW_DIR [--repo REPO_DIR] [--dry-run|--apply [--expect-plan HEX_SHA256]] [--force] [--json]
+cosveil ingest [path] --from SHADOW_DIR [--repo REPO_DIR] --patch FILE_OR_DASH [--dry-run|--apply [--expect-plan HEX_SHA256]] [--force] [--json]
 ```
 
 Repository roots default to the current directory where applicable. Restore accepts an explicit `--repo` instead of its positional root. `--deps` requires `--only` (default dependency mode: full). `--update-vault` requires `prompt --mask`. Passphrase and external-provider flags do not mix. Implicit reads use `COSVEIL_PASSPHRASE` for built-in vaults or `COSVEIL_VAULT_OPEN_CMD` for external vaults; external writes also need `COSVEIL_VAULT_SEAL_CMD`. With neither `--text` nor `--file`, prompt reads UTF-8 stdin.
 
 **Exit codes:** `0` = completed successfully (clean when auditing); a normal restore preview may list original-side conflicts and still exit 0. `1` = runtime failure, including a refused restore or failed vault authentication. A skeleton conflict can refuse even a preview. `2` = an audit or staged handoff found blocking issues; invalid CLI arguments also exit 2. `--html` neither changes that result nor replaces text/JSON on stdout. A handoff returning 2 discards its candidate instead of publishing it.
+
+Successful `restore --json` and `ingest --json` reports share `applied`, `baseline_commit`, `operations[{kind, shadow_rel_path, original_rel_path, unified_diff}]` and `conflicts[{original_rel_path, shadow_rel_path, reason}]`. Ingest also reports `patch_files`. Neither includes internal replacement byte buffers. A preview may succeed with conflicts; a refused apply is an error. The diff is private.
 
 `classify` exports exactly the review vocabulary and fixed structural metadata, not a source excerpt or an entire vault. The local model is an external operator-controlled process. Its JSON is untrusted input: normalize the envelope, validate actions/types/term membership and collisions, then atomically replace config only after the entire batch passes. Protect affects future forward transformations; historical reverse aliases remain available for older shadows.
 
@@ -224,7 +242,7 @@ Repository roots default to the current directory where applicable. Restore acce
 
 `handoff` copies the primary stream of regular files without following links, excludes the root Git database, audits the sibling staging tree, then renames that tree into place. On Unix, staged directories and files are owner-only at creation. A failed audit cannot replace an approved artifact. Replacing a nonempty destination also requires its canonical path and directory identity to match the previous publication record in the original repository. No marker is shipped. `status` uses export-time SHA-256 records for local drift; shadow counts use isolated, read-only Git plumbing against the recorded baseline, not just the latest commit.
 
-Release packaging is separate from runtime: native GitHub runners build locked dependencies, remap build paths, strip symbols, and inspect each executable for runner/workspace paths before archiving that executable alone. The tag job publishes four archives and checksums. A branch dispatch builds downloadable workflow artifacts without creating a tag or release. The Windows archive gate also rejects PDB/CodeView markers and WinSock, WinHTTP and WinINet DLL names. A tag must match the built CLI version. The CLI and HTML certificate both read the Cargo package version (2.0.0). The two macOS jobs use separate Intel and arm64 [GitHub-hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
+Release packaging is separate from runtime: native GitHub runners build locked dependencies, remap build paths, strip symbols, and inspect each executable for runner/workspace paths before archiving that executable alone. For an offline local build from a populated cache, run `python .github/release.py TARGET --package cosveil-gui --offline` (omit `--package` for the CLI). The tag job publishes eight single-executable archives (two binaries for each of four targets) and verified checksums. A branch dispatch builds downloadable workflow artifacts without creating a tag or release. The Windows archive gate also rejects PDB/CodeView markers and WinSock, WinHTTP and WinINet DLL names. A tag must match each binary’s reported package version. Both manifests specify 2.1.0; the CLI and HTML certificate read the core manifest version. The two macOS jobs use separate Intel and arm64 [GitHub-hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
 
 ## 6. Reproducible workload
 

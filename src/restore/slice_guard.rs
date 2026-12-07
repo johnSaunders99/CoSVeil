@@ -156,18 +156,22 @@ pub(super) fn verify_changes(
     repo: &Path,
     state: &ShadowExportState,
     vault: &Vault,
-    changes: &[RawShadowChange],
-) -> Result<()> {
+    changes: Vec<RawShadowChange>,
+) -> Result<(Vec<RawShadowChange>, Vec<ConflictItem>)> {
+    let mut eligible = Vec::with_capacity(changes.len());
+    let mut collisions = Vec::new();
     let mut identity = DestinationIdentity::new(repo);
     let mut reserved = None;
     #[cfg(unix)]
     let mut writes = BTreeMap::new();
     for change in changes {
-        let (source, destination) = match change {
+        let (source, destination) = match &change {
             RawShadowChange::Modified(p) | RawShadowChange::Deleted(p) => (Some(p), None),
             RawShadowChange::Added(p) => (None, Some(p)),
             RawShadowChange::Renamed { old_path, new_path } => (Some(old_path), Some(new_path)),
         };
+        #[cfg(unix)]
+        let mut source_write = None;
         if let Some(p) = source {
             let record = state
                 .original_for_shadow(p)
@@ -177,7 +181,9 @@ pub(super) fn verify_changes(
                 return Err(skeleton_conflict(record));
             }
             #[cfg(unix)]
-            writes.insert(record.original_path.clone(), p.clone());
+            {
+                source_write = Some((record.original_path.clone(), p.clone()));
+            }
             if matches!(change, RawShadowChange::Modified(_)) {
                 let path = safe_join(repo, &validate_safe_restore_target(&record.original_path)?)?;
                 match link_count(&path) {
@@ -200,7 +206,9 @@ pub(super) fn verify_changes(
                     return Err(skeleton_conflict(rec));
                 }
             }
-            let dest = safe_join(repo, &validate_safe_restore_target(&orig)?)?;
+            // Linked ancestors are a preflight refusal. Inspect the leaf separately
+            // so even a dangling link is an occupied entry, not a vacant filename.
+            let dest = review::destination(repo, &validate_safe_restore_target(&orig)?)?;
             let omitted = state.omitted_paths.as_ref().ok_or_else(|| refusal(&orig, p,
                 "legacy slice has no omitted-path inventory; re-export before adding or renaming files"))?;
             let names = reserved.get_or_insert_with(|| {
@@ -221,18 +229,32 @@ pub(super) fn verify_changes(
                     "destination overlaps an original path reserved at slice export",
                 ));
             }
-            #[cfg(unix)]
-            writes.insert(orig.clone(), p.clone());
-            if dest.try_exists().map_err(|e| CosveilError::io(&dest, e))? {
-                return Err(refusal(
-                    &orig,
-                    p,
-                    "new or renamed slice file would overwrite an existing original",
-                ));
+            match fs::symlink_metadata(&dest) {
+                Ok(_) => {
+                    // Never open, hash or diff an out-of-slice preimage. Keep checking
+                    // directory aliases, but this leaf is not a prospective write.
+                    #[cfg(unix)]
+                    if let Some((parent, _)) = orig.rsplit_once('/') {
+                        writes.entry(parent.to_owned()).or_insert_with(|| p.clone());
+                    }
+                    collisions.push(ConflictItem {
+                        original_rel_path: orig,
+                        shadow_rel_path: p.clone(),
+                        reason: "New or renamed slice file collides with an existing original entry; --force cannot overwrite it. Rename the file in the shadow.".into(),
+                    });
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(CosveilError::io(&dest, e)),
             }
+            #[cfg(unix)]
+            writes.insert(orig, p.clone());
         }
+        #[cfg(unix)]
+        writes.extend(source_write); // a blocked rename won't remove its source
+        eligible.push(change);
     }
     #[cfg(unix)]
     super::mount_guard::verify(repo, state, &writes)?;
-    Ok(())
+    Ok((eligible, collisions))
 }

@@ -26,6 +26,7 @@ pub(crate) mod file_write;
 #[cfg(any(unix, test))]
 mod mount_guard;
 mod object_guard;
+mod review;
 mod slice_guard;
 /// Options for `cosveil restore`.
 #[derive(Debug, Clone)]
@@ -52,13 +53,14 @@ pub fn run_restore(opts: &RestoreOptions) -> Result<RestorePlan> {
 /// Plan (and optionally apply) a reverse-mapped restore, optionally bypassing original-repo
 /// conflict checks when `force == true`.
 pub fn run_restore_with_force(opts: &RestoreOptions, force: bool) -> Result<RestorePlan> {
-    restore_with_patch(opts, force, None)
+    restore_with_patch(opts, force, None, None)
 }
 
 pub(crate) fn restore_with_patch(
     opts: &RestoreOptions,
     force: bool,
     sections: Option<&[crate::ingest::patch::Section]>,
+    expect_plan: Option<&str>,
 ) -> Result<RestorePlan> {
     if !is_initialized(&opts.repo_root) {
         return Err(CosveilError::NotInitialized(opts.repo_root.clone()));
@@ -168,15 +170,27 @@ pub(crate) fn restore_with_patch(
             _ => fs::read(path),
         }
     };
-    if export_state.sliced {
-        slice_guard::verify_changes(&opts.repo_root, &export_state, &vault, &raw_changes)?;
-    }
+    // Slice collisions are reviewable, never overridable. Only eligible changes
+    // reach the planner; inventory, skeleton and ancestry violations still abort.
+    let (raw_changes, mut fatal_conflicts) = if export_state.sliced {
+        slice_guard::verify_changes(&opts.repo_root, &export_state, &vault, raw_changes)?
+    } else {
+        (raw_changes, Vec::new())
+    };
+    let destination_preimage = |path: &Path| {
+        if export_state.sliced {
+            // Only vacancy was authorized. Even if someone creates this file
+            // after preflight, don't read it; publication remains create-only.
+            Ok(review::Occupied::Vacant)
+        } else {
+            review::read_occupied(path)
+        }
+    };
 
     let mut operations: Vec<RestoreFileOp> = Vec::new();
+    // Existing originals, hashed from the very buffers used to build the plan.
+    let mut before = BTreeMap::new();
     let mut conflicts: Vec<ConflictItem> = Vec::new();
-    // Unconditional conflicts (duplicate destinations, incompatible rename/delete/write ops,
-    // ambiguous redacted comment overwrites) that MUST NEVER be bypassed even with `force == true`.
-    let mut fatal_conflicts: Vec<ConflictItem> = Vec::new();
     let mut identity = DestinationIdentity::new(&opts.repo_root);
     let mut opaque = slice_guard::ReservedNames::new(
         export_state
@@ -225,9 +239,11 @@ pub(crate) fn restore_with_patch(
                     Err(e) => return Err(CosveilError::io(&orig_abs, e)),
                 };
 
+                let current_sha = before
+                    .entry(orig_rel.clone())
+                    .or_insert_with(|| sha256_hex(&orig_bytes));
                 if let Some(rec) = export_state.files_by_original.get(&orig_rel) {
-                    let current_sha = sha256_hex(&orig_bytes);
-                    if current_sha != rec.original_sha256 {
+                    if *current_sha != rec.original_sha256 {
                         conflicts.push(ConflictItem {
                             original_rel_path: orig_rel.clone(),
                             shadow_rel_path: shadow_rel.clone(),
@@ -312,11 +328,21 @@ pub(crate) fn restore_with_patch(
                 let orig_rel =
                     mapper::reverse_map_file_path(&shadow_rel, &vault, Some(&export_state));
                 let safe_orig_rel = validate_safe_restore_target(&orig_rel)?;
-                let orig_abs = safe_join(&opts.repo_root, &safe_orig_rel)?;
+                let orig_abs = review::destination(&opts.repo_root, &safe_orig_rel)?;
                 let shadow_abs = safe_join(&opts.shadow_dir, Path::new(&shadow_rel))?;
                 reject_opaque_destination(&orig_rel, &mut identity)?;
 
-                if orig_abs.exists() {
+                let occupied = match destination_preimage(&orig_abs)? {
+                    review::Occupied::NonRegular => {
+                        fatal_conflicts
+                            .push(review::blocked_destination(orig_rel, shadow_rel, None));
+                        continue;
+                    }
+                    review::Occupied::Regular(bytes) => Some(bytes),
+                    review::Occupied::Vacant => None,
+                };
+                if let Some(bytes) = &occupied {
+                    before.insert(orig_rel.clone(), sha256_hex(bytes));
                     conflicts.push(ConflictItem {
                         original_rel_path: orig_rel.clone(),
                         shadow_rel_path: shadow_rel.clone(),
@@ -336,13 +362,7 @@ pub(crate) fn restore_with_patch(
                 };
                 let is_bin = decoded_curr.is_none();
 
-                let (new_bytes, unified_diff) = if is_bin {
-                    (
-                        curr_shadow_bytes,
-                        format!("Binary file {} added\n", orig_rel),
-                    )
-                } else {
-                    let (curr_str, curr_enc) = decoded_curr.unwrap();
+                let (new_bytes, text) = if let Some((curr_str, curr_enc)) = decoded_curr {
                     let restored = mapper::reverse_map_content(
                         &curr_str,
                         Path::new(&orig_rel),
@@ -351,9 +371,19 @@ pub(crate) fn restore_with_patch(
                         &vault,
                         &config,
                     );
-                    let diff = make_unified_diff("/dev/null", &orig_rel, "", &restored);
-                    (encode_text_with_encoding(&restored, curr_enc), diff)
+                    (
+                        encode_text_with_encoding(&restored, curr_enc),
+                        Some(restored),
+                    )
+                } else {
+                    (curr_shadow_bytes, None)
                 };
+                let unified_diff = review::addition_diff(
+                    &orig_rel,
+                    occupied.as_deref(),
+                    &new_bytes,
+                    text.as_deref(),
+                );
 
                 operations.push(RestoreFileOp {
                     kind: FileChangeKind::Added,
@@ -381,8 +411,11 @@ pub(crate) fn restore_with_patch(
                 if orig_abs.is_file() {
                     let orig_bytes = read_original(&orig_rel, &orig_abs)
                         .map_err(|e| CosveilError::io(&orig_abs, e))?;
+                    let current_sha = before
+                        .entry(orig_rel.clone())
+                        .or_insert_with(|| sha256_hex(&orig_bytes));
                     if let Some(rec) = export_state.files_by_original.get(&orig_rel) {
-                        if sha256_hex(&orig_bytes) != rec.original_sha256 {
+                        if *current_sha != rec.original_sha256 {
                             conflicts.push(ConflictItem {
                                 original_rel_path: orig_rel.clone(),
                                 shadow_rel_path: shadow_rel.clone(),
@@ -425,11 +458,37 @@ pub(crate) fn restore_with_patch(
                 let safe_from_rel = validate_safe_restore_target(&from_orig)?;
                 let safe_to_rel = validate_safe_restore_target(&to_orig)?;
                 let from_abs = safe_join(&opts.repo_root, &safe_from_rel)?;
-                let to_abs = safe_join(&opts.repo_root, &safe_to_rel)?;
+                let to_abs = review::destination(&opts.repo_root, &safe_to_rel)?;
                 let shadow_new_abs = safe_join(&opts.shadow_dir, Path::new(&new_path))?;
                 reject_opaque_destination(&to_orig, &mut identity)?;
                 if !record_for(&old_path).map_or(false, |r| r.is_binary) {
                     reject_opaque_destination(&from_orig, &mut identity)?;
+                }
+
+                // A missing or drifted source must not mask a fatal destination.
+                if to_orig != from_orig {
+                    match destination_preimage(&to_abs)? {
+                        review::Occupied::NonRegular => {
+                            fatal_conflicts.push(review::blocked_destination(
+                                to_orig,
+                                new_path,
+                                Some(&from_orig),
+                            ));
+                            continue;
+                        }
+                        review::Occupied::Regular(bytes) => {
+                            before.insert(to_orig.clone(), sha256_hex(&bytes));
+                            conflicts.push(ConflictItem {
+                                original_rel_path: to_orig.clone(),
+                                shadow_rel_path: new_path.clone(),
+                                reason: format!(
+                                    "cannot rename '{}' to '{}': destination already exists",
+                                    from_orig, to_orig
+                                ),
+                            });
+                        }
+                        review::Occupied::Vacant => {}
+                    }
                 }
 
                 let orig_bytes = match fs::read(&from_abs) {
@@ -448,8 +507,11 @@ pub(crate) fn restore_with_patch(
                     Err(e) => return Err(CosveilError::io(&from_abs, e)),
                 };
 
+                let current_sha = before
+                    .entry(from_orig.clone())
+                    .or_insert_with(|| sha256_hex(&orig_bytes));
                 if let Some(rec) = export_state.files_by_original.get(&from_orig) {
-                    if sha256_hex(&orig_bytes) != rec.original_sha256 {
+                    if *current_sha != rec.original_sha256 {
                         conflicts.push(ConflictItem {
                             original_rel_path: from_orig.clone(),
                             shadow_rel_path: old_path.clone(),
@@ -459,17 +521,6 @@ pub(crate) fn restore_with_patch(
                             ),
                         });
                     }
-                }
-
-                if to_orig != from_orig && to_abs.exists() {
-                    conflicts.push(ConflictItem {
-                        original_rel_path: to_orig.clone(),
-                        shadow_rel_path: new_path.clone(),
-                        reason: format!(
-                            "cannot rename '{}' to '{}': destination already exists",
-                            from_orig, to_orig
-                        ),
-                    });
                 }
 
                 let curr_shadow_bytes =
@@ -565,11 +616,28 @@ pub(crate) fn restore_with_patch(
     detect_planned_operation_collisions(&operations, &mut fatal_conflicts, |p| identity.key(p))?;
     conflicts.extend(fatal_conflicts.iter().cloned());
 
+    let plan_digest = review::digest(
+        &baseline_commit,
+        force,
+        &conflicts,
+        &operations,
+        &before,
+        staged.as_ref(),
+    )?;
+    if let Some(expected) = expect_plan {
+        if !opts.apply || expected != plan_digest {
+            return Err(CosveilError::Config(
+                "reviewed plan changed; preview again before applying. No changes were written."
+                    .into(),
+            ));
+        }
+    }
     if !opts.apply {
         return Ok(RestorePlan {
             shadow_dir: opts.shadow_dir.clone(),
             original_repo: opts.repo_root.clone(),
             baseline_commit,
+            plan_digest,
             operations,
             conflicts,
             applied: false,
@@ -593,18 +661,25 @@ pub(crate) fn restore_with_patch(
             shadow_dir: opts.shadow_dir.clone(),
             original_repo: opts.repo_root.clone(),
             baseline_commit,
+            plan_digest,
             operations,
             conflicts,
             applied: true,
         });
     }
 
-    // Carry the decision through publication: a slice addition must still be
-    // new when its sibling temp file is renamed, not just when the plan ran.
-    let addition = if force && !export_state.sliced {
-        file_write::Destination::Either
-    } else {
-        file_write::Destination::New
+    // Carry reviewed existence and slice policy through publication. An
+    // absent destination never authorizes a later clobber merely because force was set.
+    let addition = |name: &str| {
+        if !force || export_state.sliced {
+            file_write::Destination::New
+        } else if expect_plan.is_none() {
+            file_write::Destination::Either
+        } else if before.contains_key(name) {
+            file_write::Destination::Existing
+        } else {
+            file_write::Destination::New
+        }
     };
     // Apply all operations cleanly to the original repository (NEVER touching original `.git`!)
     for op in &operations {
@@ -619,7 +694,7 @@ pub(crate) fn restore_with_patch(
                     let mode = if matches!(op.kind, FileChangeKind::Modified) {
                         file_write::Destination::Existing
                     } else {
-                        addition
+                        addition(&op.original_rel_path)
                     };
                     file_write::publish(&target, bytes, mode)
                         .map_err(|e| CosveilError::io(&target, e))?;
@@ -643,7 +718,7 @@ pub(crate) fn restore_with_patch(
                     let mode = if from_original == &op.original_rel_path {
                         file_write::Destination::Existing
                     } else {
-                        addition
+                        addition(&op.original_rel_path)
                     };
                     file_write::publish(&new_target, bytes, mode)
                         .map_err(|e| CosveilError::io(&new_target, e))?;
@@ -663,6 +738,7 @@ pub(crate) fn restore_with_patch(
         shadow_dir: opts.shadow_dir.clone(),
         original_repo: opts.repo_root.clone(),
         baseline_commit,
+        plan_digest,
         operations,
         conflicts,
         applied: true,
@@ -674,6 +750,22 @@ pub(crate) fn opaque_target(name: &str) -> CosveilError {
         "refusing to patch or overwrite opaque binary file '{}'",
         name
     ))
+}
+
+/// Public machine report: never serialize new_content (which can contain private binary data).
+pub(crate) fn plan_json(plan: &RestorePlan) -> serde_json::Value {
+    let operations: Vec<_> = plan
+        .operations
+        .iter()
+        .map(|op| {
+            serde_json::json!({
+                "kind": op.kind, "shadow_rel_path": op.shadow_rel_path,
+                "original_rel_path": op.original_rel_path, "unified_diff": op.unified_diff
+            })
+        })
+        .collect();
+    serde_json::json!({"applied": plan.applied, "baseline_commit": plan.baseline_commit, "plan_digest": plan.plan_digest,
+        "operations": operations, "conflicts": plan.conflicts})
 }
 
 /// Format a human-readable summary and unified diff preview for a [`RestorePlan`].
@@ -751,7 +843,8 @@ pub(crate) fn validate_safe_restore_target(rel_posix: &str) -> Result<PathBuf> {
                 #[cfg(windows)]
                 if s.contains(':') || s.ends_with('.') || s.ends_with(' ') {
                     return Err(CosveilError::Config(format!(
-                        "refusing ambiguous Windows restore path '{}'", rel_posix
+                        "refusing ambiguous Windows restore path '{}'",
+                        rel_posix
                     )));
                 }
                 if s.eq_ignore_ascii_case(".git") || s.eq_ignore_ascii_case(COSVEIL_DIR) {
